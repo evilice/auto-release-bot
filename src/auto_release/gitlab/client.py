@@ -66,3 +66,72 @@ class GitlabClient:
         )
         resp.raise_for_status()
         return resp.text
+
+    # --- Write-операции волны (M3). Вызываются только реальным исполнителем
+    # --- при dry_run=False и явной команде; dry-run их не трогает.
+
+    def _post(self, path: str, data: dict) -> dict:
+        resp = self._http.post(path, json=data)
+        resp.raise_for_status()
+        return resp.json()
+
+    def _put(self, path: str, data: dict) -> dict:
+        resp = self._http.put(path, json=data)
+        resp.raise_for_status()
+        return resp.json()
+
+    def open_merge_requests(self, full_path: str, source: str, target: str) -> list:
+        return self._get(
+            f"{self._project_path(full_path)}/merge_requests"
+            f"?source_branch={quote(source, safe='')}&target_branch={quote(target, safe='')}"
+            "&state=opened"
+        )
+
+    def create_merge_request(self, full_path: str, source: str, target: str, title: str) -> dict:
+        return self._post(f"{self._project_path(full_path)}/merge_requests", {
+            "source_branch": source, "target_branch": target, "title": title,
+            "squash": False, "remove_source_branch": False,
+        })
+
+    def update_merge_request(self, full_path: str, iid: int, **flags) -> dict:
+        return self._put(f"{self._project_path(full_path)}/merge_requests/{iid}", flags)
+
+    def get_merge_request(self, full_path: str, iid: int) -> dict:
+        return self._get(f"{self._project_path(full_path)}/merge_requests/{iid}")
+
+    def accept_merge_request(self, full_path: str, iid: int, sha: str) -> dict:
+        return self._put(f"{self._project_path(full_path)}/merge_requests/{iid}/merge", {
+            "squash": False, "should_remove_source_branch": False, "sha": sha,
+        })
+
+    def get_tag(self, full_path: str, tag: str) -> dict | None:
+        resp = self._http.get(f"{self._project_path(full_path)}/repository/tags/{quote(tag, safe='')}")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json()
+
+    def create_tag(self, full_path: str, tag: str, ref: str, message: str) -> dict:
+        return self._post(f"{self._project_path(full_path)}/repository/tags", {
+            "tag_name": tag, "ref": ref, "message": message,
+        })
+
+    def pipelines_for_ref(self, full_path: str, ref: str) -> list:
+        return self._get(
+            f"{self._project_path(full_path)}/pipelines"
+            f"?ref={quote(ref, safe='')}&order_by=id&sort=desc&per_page=20"
+        )
+
+    def pipeline_jobs(self, full_path: str, pipeline_id: int) -> list:
+        return self._get(
+            f"{self._project_path(full_path)}/pipelines/{pipeline_id}/jobs?per_page=100"
+        )
+
+    def retry_job(self, full_path: str, job_id: int) -> dict:
+        return self._post(f"{self._project_path(full_path)}/jobs/{job_id}/retry", {})
+
+    def play_job(self, full_path: str, job_id: int, variables: dict | None = None) -> dict:
+        data = {"job_variables_attributes": [
+            {"key": k, "value": v} for k, v in (variables or {}).items()
+        ]}
+        return self._post(f"{self._project_path(full_path)}/jobs/{job_id}/play", data)

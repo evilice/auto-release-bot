@@ -133,39 +133,74 @@ def run_compose_cycle(settings: Settings, trigger: str, contour: str | None = No
     return release_id
 
 
+def _real_runner(settings: Settings, manifest: Manifest, contour: str):
+    """Реальный исполнитель контура B (D-017: только при real_execution_enabled)."""
+    from auto_release.orchestrator.gitops import GitOps
+    from auto_release.orchestrator.runner import WaveRunner
+
+    client = GitlabClient(settings.gitlab_url, settings.gitlab_token)
+    runner = WaveRunner(client, GitOps(dry_run=False), dry_run=False,
+                        clones_dir=settings.clones_dir)
+    runner.items = {i.repo: i for i in manifest.with_changes if i.contour == contour}
+    for repo in runner.items:
+        spec = SPECS[repo]
+        ctx = runner.ctx.setdefault(repo, {})
+        if spec.prod_branch:
+            ctx["merge_sha"] = client.branch_head(repo, spec.prod_branch)["commit"]["id"]
+        opened = client.open_merge_requests(repo, spec.working_branch, spec.prod_branch)
+        if opened:
+            ctx["iid"] = opened[0]["iid"]
+    return runner, client
+
+
 def execute_wave(settings: Settings, release_id: int, manifest: Manifest, author: str = "") -> None:
     """Исполняет шаги волны персистентно; resume с первого незавершённого.
 
-    M2: симуляция. Реальные шаги — M3 (контур A) / M4 (контур B);
-    сбой шага → INCIDENT + событие в бот.
+    По умолчанию — симуляция (D-017: запуски заморожены). Реальный write-путь
+    контура B — только при settings.real_execution_enabled; сбой шага → INCIDENT.
     """
     url = settings.database_url
+    contours = {i.contour for i in manifest.with_changes}
+    contour = contours.pop() if len(contours) == 1 else None
     if not db.wave_steps(url, release_id):
-        db.save_wave_steps(url, release_id, wave.plan_wave(manifest))
+        db.save_wave_steps(url, release_id, wave.plan_wave(manifest, contour=contour))
     steps = db.wave_steps(url, release_id)
-    for step in steps:
-        if step["status"] in ("done", "skipped"):
-            continue
-        db.set_step_status(url, step["id"], "running")
-        try:
-            # M2: симуляция — записей во внешние системы нет
-            db.set_step_status(url, step["id"], "done", "simulation")
-        except Exception as exc:  # noqa: BLE001 — сбой шага не валит дирижёр
-            db.set_step_status(url, step["id"], "failed", str(exc))
-            db.set_status(url, release_id, ReleaseState.INCIDENT)
-            db.emit_event(url, "wave_failed", release_id,
-                          {"repo": step["repo"], "step": step["step"], "error": str(exc)})
-            log.error("релиз %s: шаг '%s' (%s) упал: %s",
-                      release_id, step["step"], step["repo"], exc)
-            return
+
+    real = settings.real_execution_enabled and contour == "B"
+    runner = client = None
+    if real:
+        runner, client = _real_runner(settings, manifest, contour)
+    mode = "real" if real else "simulation"
+
+    try:
+        for step in steps:
+            if step["status"] in ("done", "skipped"):
+                continue
+            db.set_step_status(url, step["id"], "running")
+            try:
+                if real:
+                    runner.run_step(step["repo"], step["step"])
+                db.set_step_status(url, step["id"], "done", mode)
+            except Exception as exc:  # noqa: BLE001 — сбой шага не валит дирижёр
+                db.set_step_status(url, step["id"], "failed", str(exc))
+                db.set_status(url, release_id, ReleaseState.INCIDENT)
+                db.emit_event(url, "wave_failed", release_id,
+                              {"repo": step["repo"], "step": step["step"], "error": str(exc)})
+                log.error("релиз %s: шаг '%s' (%s) упал: %s",
+                          release_id, step["step"], step["repo"], exc)
+                return
+    finally:
+        if client is not None:
+            client.close()
+
     db.emit_event(url, "wave_progress", release_id,
-                  {"mode": "simulation", "steps": len(steps),
+                  {"mode": mode, "steps": len(steps),
                    "repos": [i.repo for i in manifest.with_changes]})
     db.set_status(url, release_id, ReleaseState.VERIFYING)
     db.set_status(url, release_id, ReleaseState.RELEASED)
     db.emit_event(url, "released", release_id,
-                  {"simulation": True, "steps": len(steps), "author": author})
-    log.info("релиз %s: симуляция волны завершена (%d шагов)", release_id, len(steps))
+                  {"simulation": not real, "steps": len(steps), "author": author})
+    log.info("релиз %s: волна завершена (%d шагов, режим %s)", release_id, len(steps), mode)
 
 
 def handle_command(settings: Settings, cmd: dict) -> None:

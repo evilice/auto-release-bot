@@ -20,6 +20,11 @@ class Settings(BaseSettings):
 
     clones_dir: str = "/home/sp/projects/TU"
 
+    # D-017: реальные деплои заморожены. Real execution — только после явного
+    # включения (REAL_EXECUTION_ENABLED=true) и команды оператора; по умолчанию
+    # approve запускает симуляцию.
+    real_execution_enabled: bool = False
+
     @property
     def approver_ids(self) -> set[int]:
         return {int(x) for x in self.telegram_approver_ids.split(",") if x.strip()}
