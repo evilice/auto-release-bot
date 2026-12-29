@@ -18,6 +18,7 @@ from auto_release.core.models import Manifest
 from auto_release.core.registry import REGISTRY
 from auto_release.gitlab import GitlabClient
 from auto_release.orchestrator import livebundle
+from auto_release.orchestrator.e2e import E2E_STEP, E2eRunner
 from auto_release.orchestrator.gitops import GitOps
 from auto_release.orchestrator.livebundle import PROD_URLS
 from auto_release.orchestrator.release import ReleaseStop
@@ -44,9 +45,14 @@ class WaveRunner:
         self.http_factory = http_factory
         self.ctx: dict[str, dict] = {}
         self.items: dict[str, object] = {}
+        self.impact: dict = {}
+        self.heartbeat = None
+        self.e2e_results: dict = {}
+        self._e2e: E2eRunner | None = None
 
     def run(self, manifest: Manifest, contour: str) -> dict:
         self.items = {i.repo: i for i in manifest.with_changes if i.contour == contour}
+        self.impact = manifest.impact
         steps = plan_wave(manifest, contour=contour)
         done = []
         for step in steps:
@@ -56,7 +62,10 @@ class WaveRunner:
 
     def run_step(self, repo: str, action: str) -> None:
         if repo == "*":
-            self._wait_all_apps()
+            if action == E2E_STEP:
+                self._run_e2e()
+            else:
+                self._wait_all_apps()
             return
         spec = SPECS[repo]
         item = self.items[repo]
@@ -84,6 +93,17 @@ class WaveRunner:
 
     def _clones_dir(self) -> str:
         return self.clones_dir
+
+    def _run_e2e(self) -> None:
+        sections = list(self.impact.get("plan") or [])
+        if not sections:
+            log.info("e2e: план тестов пуст — прогон не нужен")
+            return
+        if self._e2e is None:
+            self._e2e = E2eRunner(self.client, dry_run=self.dry_run,
+                                  heartbeat=self.heartbeat)
+        self._e2e.run(sections)
+        self.e2e_results = self._e2e.results
 
     # --- MR / merge / tag -------------------------------------------------
 

@@ -140,3 +140,17 @@ class GitlabClient:
             {"key": k, "value": v} for k, v in (variables or {}).items()
         ]}
         return self._post(f"{self._project_path(full_path)}/jobs/{job_id}/play", data)
+
+    def create_pipeline(self, full_path: str, ref: str, variables: dict | None = None) -> dict:
+        data = {"ref": ref, "variables": [
+            {"key": k, "value": v} for k, v in (variables or {}).items()
+        ]}
+        return self._post(f"{self._project_path(full_path)}/pipeline", data)
+
+    def pipeline(self, full_path: str, pipeline_id: int) -> dict:
+        return self._get(f"{self._project_path(full_path)}/pipelines/{pipeline_id}")
+
+    def test_report_summary(self, full_path: str, pipeline_id: int) -> dict:
+        return self._get(
+            f"{self._project_path(full_path)}/pipelines/{pipeline_id}/test_report_summary"
+        )

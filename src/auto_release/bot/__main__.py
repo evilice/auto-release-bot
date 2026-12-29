@@ -236,11 +236,13 @@ async def deliver_one(bot: Bot, event: dict) -> None:
         )
     elif kind == "wave_progress":
         repos = ", ".join(payload.get("repos", []))
-        await bot.send_message(
-            chat_id,
-            f"Релиз #{release_id}: волна ({payload.get('mode')}) — "
-            f"{payload.get('steps')} шагов по {repos}",
-        )
+        text = (f"Релиз #{release_id}: волна ({payload.get('mode')}) — "
+                f"{payload.get('steps')} шагов по {repos}")
+        e2e = payload.get("e2e") or {}
+        if e2e:
+            passed = sum(1 for r in e2e.values() if r.get("verdict") == "passed")
+            text += f"\ne2e (qa-e2e CI): {passed}/{len(e2e)} разделов зелёные"
+        await bot.send_message(chat_id, text)
     elif kind == "postponed":
         await bot.send_message(chat_id, f"Релиз #{release_id} отложен ({payload.get('author')}).")
     elif kind == "cancelled":

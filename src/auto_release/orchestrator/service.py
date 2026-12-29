@@ -144,6 +144,7 @@ def _real_runner(settings: Settings, manifest: Manifest, contour: str):
     runner = WaveRunner(client, GitOps(dry_run=False), dry_run=False,
                         clones_dir=settings.clones_dir)
     runner.items = {i.repo: i for i in manifest.with_changes if i.contour == contour}
+    runner.impact = manifest.impact
     for repo in runner.items:
         spec = SPECS[repo]
         ctx = runner.ctx.setdefault(repo, {})
@@ -181,6 +182,7 @@ def execute_wave(settings: Settings, release_id: int, manifest: Manifest, author
             db.set_step_status(url, step["id"], "running")
             try:
                 if real:
+                    runner.heartbeat = lambda sid=step["id"]: db.touch_step(url, sid)
                     runner.run_step(step["repo"], step["step"])
                 db.set_step_status(url, step["id"], "done", mode)
             except Exception as exc:  # noqa: BLE001 — сбой шага не валит дирижёр
@@ -197,7 +199,8 @@ def execute_wave(settings: Settings, release_id: int, manifest: Manifest, author
 
     db.emit_event(url, "wave_progress", release_id,
                   {"mode": mode, "steps": len(steps),
-                   "repos": [i.repo for i in manifest.with_changes]})
+                   "repos": [i.repo for i in manifest.with_changes],
+                   "e2e": runner.e2e_results if real else {}})
     db.set_status(url, release_id, ReleaseState.VERIFYING)
     db.set_status(url, release_id, ReleaseState.RELEASED)
     db.emit_event(url, "released", release_id,

@@ -22,6 +22,7 @@ from auto_release.core.version import SEMVER_RE
 from auto_release.gitlab import GitlabClient
 from auto_release.orchestrator import sync, wave
 from auto_release.orchestrator.compose import compose_item
+from auto_release.orchestrator.impact import build_impact
 
 log = logging.getLogger("executor")
 
@@ -126,6 +127,7 @@ def _concrete_steps(spec: RepoSpec, item: RepoItem) -> list[dict]:
 
 def dry_run_wave(settings: Settings, manifest: Manifest, contour: str) -> dict:
     """План волны контура с проверкой стоп-правил. Ничего не исполняет."""
+    manifest.impact = build_impact(manifest)
     client = GitlabClient(settings.gitlab_url, settings.gitlab_token)
     repos: list[dict] = []
     blockers: list[str] = []

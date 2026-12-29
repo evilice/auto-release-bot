@@ -6,6 +6,7 @@
 import logging
 
 from auto_release.core.models import Manifest
+from auto_release.orchestrator.e2e import E2E_STEP
 
 log = logging.getLogger("wave")
 
@@ -33,6 +34,8 @@ def plan_wave(manifest: Manifest, contour: str | None = None) -> list[dict]:
     standalone = [i for i in changed if i.role == "standalone"]
 
     steps: list[dict] = []
+    if manifest.impact.get("plan"):
+        steps.append({"repo": "*", "step": E2E_STEP})
     for item in standalone:
         for step in steps_for(item.role):
             steps.append({"repo": item.repo, "step": step})

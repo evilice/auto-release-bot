@@ -288,6 +288,13 @@ def set_step_status(database_url: str, step_id: int, status: str, detail: str = 
         conn.commit()
 
 
+def touch_step(database_url: str, step_id: int) -> None:
+    """Heartbeat долгого шага: watchdog не считает ожидание зависанием."""
+    with psycopg.connect(database_url) as conn:
+        conn.execute("UPDATE wave_step SET updated_at = now() WHERE id = %s", (step_id,))
+        conn.commit()
+
+
 def emit_event(
     database_url: str, kind: str, release_id: int | None = None, payload: dict | None = None
 ) -> int:
