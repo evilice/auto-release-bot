@@ -105,6 +105,14 @@ def test_report_contains_impact_section():
     assert "egais-alco-registers" in report
 
 
+def test_card_a_verdict():
+    m = Manifest(created_at="t", items=[_item("tusoft/goods-manager", role="standalone",
+        contour="A", files=["erp/static/js/api/x.ts"])])
+    m.impact = build_impact(m)
+    text = composition_card(1, m)
+    assert "Тесты goods-manager: full @smoke" in text
+
+
 def test_legacy_manifest_without_impact():
     m = Manifest.model_validate({"created_at": "t", "items": []})
     assert m.impact == {}

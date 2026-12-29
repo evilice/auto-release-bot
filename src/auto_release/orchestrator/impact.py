@@ -200,9 +200,13 @@ def render_impact(impact: dict) -> list[str]:
 
 def card_impact(impact: dict) -> list[str]:
     """Компактный блок для карточки подтверждения в Telegram."""
-    if not impact or not impact.get("plan"):
+    if not impact:
         return []
-    lines = ["", f"План тестов: {', '.join(impact['plan'])}"]
+    lines = []
+    if impact.get("verdict_a"):
+        lines.append(f"Тесты goods-manager: {impact['verdict_a']}")
+    if impact.get("plan"):
+        lines.append(f"План тестов: {', '.join(impact['plan'])}")
     if impact.get("zones"):
         lines.append("Непокрыто: " + "; ".join(impact["zones"]))
-    return lines
+    return [""] + lines if lines else []
