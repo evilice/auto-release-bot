@@ -1,8 +1,9 @@
-"""Сервис-дирижёр (M2): планировщик 09:00 + обработка команд бота.
+"""Сервис-дирижёр (M2+): планировщик 09:00 + обработка команд бота.
 
 Запуск: python -m auto_release.orchestrator.service
-Качественные фазы Ф3–Ф7 — упрощённый режим (gate из CI); исполнение волны —
-симуляция. Реальные деплои — M3/M4.
+Качественные фазы Ф3–Ф7 — упрощённый режим (строгий gate из CI, D-016);
+исполнение волны — симуляция с персистентными шагами (resume после рестарта).
+Реальные деплои — M3 (контур A) / M4 (контур B).
 """
 
 import logging
@@ -13,21 +14,65 @@ from pathlib import Path
 from auto_release.core import Settings
 from auto_release.core.models import Manifest
 from auto_release.core.registry import REGISTRY
-from auto_release.core.state import ReleaseState
+from auto_release.core.state import TERMINAL, ReleaseState
 from auto_release.gitlab import GitlabClient
 from auto_release.orchestrator import db, sync, wave
-from auto_release.orchestrator.compose import compose_item, render_report
+from auto_release.orchestrator.compose import compose_item, render_report, select_gate
 
 log = logging.getLogger("orchestrator")
 
 POLL_SECONDS = 5
+GATE_POLL_SECONDS = 30
+GATE_WAIT_SECONDS = 600
+WAVE_STALL_MINUTES = 30
+GATE_RUNNING = {"created", "pending", "running", "waiting_for_resource"}
+
+SPECS = {s.full_path: s for s in REGISTRY}
+
+
+def gate_snapshot(client: GitlabClient, manifest: Manifest) -> list[dict]:
+    """Актуальные головы и push-gate changed-репо (ре-валидация манифеста)."""
+    snap = []
+    for item in manifest.with_changes:
+        spec = SPECS[item.repo]
+        head = client.branch_head(item.repo, spec.working_branch)["commit"]["id"]
+        gate = select_gate(client.pipelines_for_sha(item.repo, head), spec.working_branch)
+        snap.append({
+            "repo": item.repo,
+            "head_sha": head,
+            "manifest_sha": item.head_sha,
+            "gate": gate["status"] if gate else "none",
+            "web_url": gate.get("web_url", "") if gate else "",
+        })
+    return snap
+
+
+def evaluate_gate(settings: Settings, manifest: Manifest) -> tuple[bool, list[dict]]:
+    """Строгий gate (D-016): только success push-пайплайна; идущий — ждём до 10 мин."""
+    client = GitlabClient(settings.gitlab_url, settings.gitlab_token)
+    try:
+        deadline = time.monotonic() + GATE_WAIT_SECONDS
+        while True:
+            snap = gate_snapshot(client, manifest)
+            running = [s["repo"] for s in snap if s["gate"] in GATE_RUNNING]
+            if not running or time.monotonic() >= deadline:
+                break
+            log.info("gate идёт (%s) — ждём %dс", ", ".join(running), GATE_POLL_SECONDS)
+            time.sleep(GATE_POLL_SECONDS)
+        ok = all(
+            s["gate"] == "success" and s["head_sha"] == s["manifest_sha"] for s in snap
+        )
+        return ok, snap
+    finally:
+        client.close()
 
 
 def run_compose_cycle(settings: Settings, trigger: str) -> int | None:
-    active = db.active_release(settings.database_url)
+    url = settings.database_url
+    active = db.active_release(url)
     if active:
         log.info("активный релиз %s (%s) — новый цикл не запускается", active["id"], active["status"])
-        db.emit_event(settings.database_url, "compose_skipped", active["id"],
+        db.emit_event(url, "compose_skipped", active["id"],
                       {"reason": "active_release", "trigger": trigger})
         return None
 
@@ -42,25 +87,39 @@ def run_compose_cycle(settings: Settings, trigger: str) -> int | None:
     finally:
         client.close()
 
+    changed = manifest.with_changes
+    ok, snap = True, []
+    if changed:
+        ok, snap = evaluate_gate(settings, manifest)
+        by_repo = {s["repo"]: s for s in snap}
+        for item in changed:
+            item.gate_status = by_repo[item.repo]["gate"]
+            item.gate_web_url = by_repo[item.repo]["web_url"]
+
     release_id = db.save_manifest(
-        settings.database_url, manifest.model_dump_json(),
-        [i.model_dump() for i in manifest.items],
+        url, manifest.model_dump_json(), [i.model_dump() for i in manifest.items],
     )
     report = render_report(manifest, {})
     var_dir = Path("var")
     var_dir.mkdir(exist_ok=True)
-    report_path = var_dir / f"compose-{datetime.now().strftime('%Y%m%d-%H%M%S')}.md"
+    report_path = var_dir / f"compose-{datetime.now():%Y%m%d-%H%M%S}.md"
     report_path.write_text(report, encoding="utf-8")
 
-    changed = manifest.with_changes
     if not changed:
-        db.set_status(settings.database_url, release_id, ReleaseState.CANCELLED)
-        db.emit_event(settings.database_url, "no_changes", release_id, {"trigger": trigger})
+        db.set_status(url, release_id, ReleaseState.CANCELLED)
+        db.emit_event(url, "no_changes", release_id, {"trigger": trigger})
         log.info("релиз %s: изменений нет", release_id)
         return release_id
 
-    db.set_status(settings.database_url, release_id, ReleaseState.AWAITING_APPROVAL)
-    db.emit_event(settings.database_url, "composition_ready", release_id, {
+    if not ok:
+        db.set_status(url, release_id, ReleaseState.BLOCKED)
+        db.emit_event(url, "gate_blocked", release_id, {"gates": snap, "trigger": trigger})
+        bad = ", ".join(f"{s['repo']}={s['gate']}" for s in snap if s["gate"] != "success")
+        log.warning("релиз %s: заблокирован gate (%s)", release_id, bad)
+        return release_id
+
+    db.set_status(url, release_id, ReleaseState.AWAITING_APPROVAL)
+    db.emit_event(url, "composition_ready", release_id, {
         "trigger": trigger,
         "changed": len(changed),
         "total": len(manifest.items),
@@ -72,61 +131,130 @@ def run_compose_cycle(settings: Settings, trigger: str) -> int | None:
     return release_id
 
 
+def execute_wave(settings: Settings, release_id: int, manifest: Manifest, author: str = "") -> None:
+    """Исполняет шаги волны персистентно; resume с первого незавершённого.
+
+    M2: симуляция. Реальные шаги — M3 (контур A) / M4 (контур B);
+    сбой шага → INCIDENT + событие в бот.
+    """
+    url = settings.database_url
+    if not db.wave_steps(url, release_id):
+        db.save_wave_steps(url, release_id, wave.plan_wave(manifest))
+    steps = db.wave_steps(url, release_id)
+    for step in steps:
+        if step["status"] in ("done", "skipped"):
+            continue
+        db.set_step_status(url, step["id"], "running")
+        try:
+            # M2: симуляция — записей во внешние системы нет
+            db.set_step_status(url, step["id"], "done", "simulation")
+        except Exception as exc:  # noqa: BLE001 — сбой шага не валит дирижёр
+            db.set_step_status(url, step["id"], "failed", str(exc))
+            db.set_status(url, release_id, ReleaseState.INCIDENT)
+            db.emit_event(url, "wave_failed", release_id,
+                          {"repo": step["repo"], "step": step["step"], "error": str(exc)})
+            log.error("релиз %s: шаг '%s' (%s) упал: %s",
+                      release_id, step["step"], step["repo"], exc)
+            return
+    db.emit_event(url, "wave_progress", release_id,
+                  {"mode": "simulation", "steps": len(steps),
+                   "repos": [i.repo for i in manifest.with_changes]})
+    db.set_status(url, release_id, ReleaseState.VERIFYING)
+    db.set_status(url, release_id, ReleaseState.RELEASED)
+    db.emit_event(url, "released", release_id,
+                  {"simulation": True, "steps": len(steps), "author": author})
+    log.info("релиз %s: симуляция волны завершена (%d шагов)", release_id, len(steps))
+
+
 def handle_command(settings: Settings, cmd: dict) -> None:
     kind = cmd["kind"]
     release_id = cmd["release_id"]
     author = f"{cmd['author_name']} ({cmd['author_id']})"
+    url = settings.database_url
 
     if kind == "compose":
-        db.add_audit(settings.database_url, "compose", author_id=cmd["author_id"],
+        db.add_audit(url, "compose", author_id=cmd["author_id"],
                      author_name=cmd["author_name"], details="ручной запуск")
         run_compose_cycle(settings, trigger="manual")
-        db.finish_command(settings.database_url, cmd["id"])
+        db.finish_command(url, cmd["id"])
         return
 
     if release_id is None:
-        db.finish_command(settings.database_url, cmd["id"], "rejected")
+        db.finish_command(url, cmd["id"], "rejected")
         return
-    release = db.get_release(settings.database_url, release_id)
+    release = db.get_release(url, release_id)
     if release is None:
-        db.finish_command(settings.database_url, cmd["id"], "rejected")
+        db.finish_command(url, cmd["id"], "rejected")
         return
+    status = ReleaseState(release["status"])
 
-    if kind in ("approve", "postpone", "cancel") and release["status"] != "awaiting_approval":
+    allowed = {
+        "approve": status == ReleaseState.AWAITING_APPROVAL,
+        "postpone": status == ReleaseState.AWAITING_APPROVAL,
+        "cancel": status == ReleaseState.AWAITING_APPROVAL,
+        "abort": status not in TERMINAL,
+        "retry": status == ReleaseState.INCIDENT,
+    }
+    if kind not in allowed or not allowed[kind]:
         log.warning("команда %s к релизу %s в статусе %s — отклонена",
                     kind, release_id, release["status"])
-        db.finish_command(settings.database_url, cmd["id"], "rejected")
-        db.emit_event(settings.database_url, "command_rejected", release_id,
+        db.finish_command(url, cmd["id"], "rejected")
+        db.emit_event(url, "command_rejected", release_id,
                       {"kind": kind, "status": release["status"]})
         return
 
-    db.add_audit(settings.database_url, kind, release_id, cmd["author_id"], cmd["author_name"])
+    db.add_audit(url, kind, release_id, cmd["author_id"], cmd["author_name"])
 
     if kind == "approve":
-        db.set_status(settings.database_url, release_id, ReleaseState.APPROVED)
-        db.mark_simulation(settings.database_url, release_id)
-        db.set_status(settings.database_url, release_id, ReleaseState.EXECUTING)
         manifest = Manifest.model_validate(release["manifest"])
-        trace = wave.simulate_wave(manifest)
-        db.emit_event(settings.database_url, "wave_progress", release_id,
-                      {"mode": "simulation", "steps": len(trace),
-                       "repos": [i.repo for i in manifest.with_changes]})
-        db.set_status(settings.database_url, release_id, ReleaseState.VERIFYING)
-        db.set_status(settings.database_url, release_id, ReleaseState.RELEASED)
-        db.emit_event(settings.database_url, "released", release_id,
-                      {"simulation": True, "steps": len(trace), "author": author})
-        log.info("релиз %s: симуляция волны завершена (%d шагов)", release_id, len(trace))
+        ok, snap = evaluate_gate(settings, manifest)
+        stale = [s["repo"] for s in snap if s["head_sha"] != s["manifest_sha"]]
+        if stale or not ok:
+            db.set_status(url, release_id, ReleaseState.BLOCKED)
+            db.emit_event(url, "manifest_stale" if stale else "gate_blocked", release_id,
+                          {"gates": snap, "stale": stale})
+            db.finish_command(url, cmd["id"], "rejected")
+            log.warning("релиз %s: approve отклонён (stale=%s, gate ok=%s)",
+                        release_id, stale, ok)
+            return
+        db.set_status(url, release_id, ReleaseState.APPROVED)
+        db.mark_simulation(url, release_id)
+        db.set_status(url, release_id, ReleaseState.EXECUTING)
+        execute_wave(settings, release_id, manifest, author)
     elif kind == "postpone":
-        db.set_status(settings.database_url, release_id, ReleaseState.POSTPONED)
-        db.emit_event(settings.database_url, "postponed", release_id, {"author": author})
+        db.set_status(url, release_id, ReleaseState.POSTPONED)
+        db.emit_event(url, "postponed", release_id, {"author": author})
     elif kind == "cancel":
-        db.set_status(settings.database_url, release_id, ReleaseState.CANCELLED)
-        db.emit_event(settings.database_url, "cancelled", release_id, {"author": author})
-    else:
-        db.finish_command(settings.database_url, cmd["id"], "rejected")
-        return
+        db.set_status(url, release_id, ReleaseState.CANCELLED)
+        db.emit_event(url, "cancelled", release_id, {"author": author})
+    elif kind == "abort":
+        db.set_status(url, release_id, ReleaseState.ABORTED)
+        db.emit_event(url, "aborted", release_id,
+                      {"author": author, "from": release["status"]})
+    elif kind == "retry":
+        db.set_status(url, release_id, ReleaseState.EXECUTING)
+        manifest = Manifest.model_validate(release["manifest"])
+        execute_wave(settings, release_id, manifest, author)
 
-    db.finish_command(settings.database_url, cmd["id"])
+    db.finish_command(url, cmd["id"])
+
+
+def resume_and_watch(settings: Settings) -> None:
+    """Resume EXECUTING после рестарта; watchdog зависшей волны → INCIDENT."""
+    url = settings.database_url
+    active = db.active_release(url)
+    if not active or active["status"] != ReleaseState.EXECUTING:
+        return
+    steps = db.wave_steps(url, active["id"])
+    last = max((s["updated_at"] for s in steps), default=active["updated_at"])
+    age_min = (datetime.now(UTC) - datetime.fromisoformat(last)).total_seconds() / 60
+    if age_min > WAVE_STALL_MINUTES:
+        db.set_status(url, active["id"], ReleaseState.INCIDENT)
+        db.emit_event(url, "wave_stalled", active["id"], {"minutes": int(age_min)})
+        log.warning("релиз %s: волна зависла (%d мин) — INCIDENT", active["id"], int(age_min))
+        return
+    log.info("релиз %s: продолжаю волну с незавершённого шага", active["id"])
+    execute_wave(settings, active["id"], Manifest.model_validate(active["manifest"]))
 
 
 def already_composed_today(settings: Settings) -> bool:
@@ -151,7 +279,9 @@ def main() -> None:
     while True:
         try:
             for cmd in db.pending_commands(settings.database_url):
-                handle_command(settings, cmd)
+                if db.claim_command(settings.database_url, cmd["id"]):
+                    handle_command(settings, cmd)
+            resume_and_watch(settings)
             now = datetime.now()
             if (now.hour, now.minute) >= (hour, minute) and not already_composed_today(settings):
                 run_compose_cycle(settings, trigger="schedule")

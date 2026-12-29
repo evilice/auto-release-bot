@@ -57,7 +57,7 @@ class GitlabClient:
         )
 
     def pipelines_for_sha(self, full_path: str, sha: str) -> list:
-        return self._get(f"{self._project_path(full_path)}/pipelines?sha={sha}&per_page=5")
+        return self._get(f"{self._project_path(full_path)}/pipelines?sha={sha}&per_page=20")
 
     def file_at_ref(self, full_path: str, file_path: str, ref: str) -> str:
         resp = self._http.get(

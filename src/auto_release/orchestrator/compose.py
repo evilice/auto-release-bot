@@ -35,6 +35,17 @@ def _latest_prod_tag(client: GitlabClient, spec: RepoSpec) -> str:
     raise RuntimeError(f"{spec.full_path}: прод-тег на {spec.working_branch} не найден")
 
 
+def select_gate(pipelines: list[dict], ref: str) -> dict | None:
+    """Gate = свежайший push-пайплайн рабочей ветки (не ночной e2e, D-016).
+
+    Список пайплайнов GitLab отсортирован новыми первыми.
+    """
+    for p in pipelines:
+        if p.get("source") == "push" and p.get("ref") == ref:
+            return p
+    return None
+
+
 def _prod_version(client: GitlabClient, spec: RepoSpec, clones_dir: str, prod_ref: str) -> str:
     if spec.contour == "B":
         raw = sync.read_file_at_ref(spec, clones_dir, f"origin/{prod_ref}", "package.json")
@@ -103,10 +114,10 @@ def compose_item(
         elif item.version_current:
             item.version_candidate = next_patch(item.version_current)
 
-        pipelines = client.pipelines_for_sha(spec.full_path, head_sha)
-        if pipelines:
-            item.gate_status = pipelines[0]["status"]
-            item.gate_web_url = pipelines[0].get("web_url", "")
+        gate = select_gate(client.pipelines_for_sha(spec.full_path, head_sha), spec.working_branch)
+        if gate:
+            item.gate_status = gate["status"]
+            item.gate_web_url = gate.get("web_url", "")
         else:
             item.gate_status = "none"
     except Exception as exc:  # noqa: BLE001 — сбой одного репо не валит весь сбор состава
@@ -191,6 +202,14 @@ def main() -> None:
     if not settings.gitlab_token:
         raise SystemExit("GITLAB_TOKEN не задан")
 
+    if not args.skip_db:
+        db.ensure_schema(settings.database_url)
+        active = db.active_release(settings.database_url)
+        if active:
+            raise SystemExit(
+                f"активный релиз #{active['id']} ({active['status']}) — сбор состава заблокирован"
+            )
+
     if args.skip_sync:
         heads = {}
     else:
@@ -212,7 +231,6 @@ def main() -> None:
 
     release_id = None
     if not args.skip_db:
-        db.ensure_schema(settings.database_url)
         release_id = db.save_manifest(
             settings.database_url,
             manifest.model_dump_json(),

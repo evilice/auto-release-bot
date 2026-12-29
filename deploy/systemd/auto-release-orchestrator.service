@@ -1,0 +1,13 @@
+[Unit]
+Description=auto-release orchestrator (daily compose + wave conductor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/home/sp/projects/TU/auto-release
+ExecStart=/home/sp/projects/TU/auto-release/.venv/bin/python -m auto_release.orchestrator.service
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

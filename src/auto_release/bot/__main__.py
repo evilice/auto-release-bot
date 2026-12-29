@@ -13,7 +13,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from auto_release.bot.render import composition_card, history_text, released_text
+from auto_release.bot.render import TG_LIMIT, composition_card, history_text, released_text
 from auto_release.core import Settings
 from auto_release.core.models import Manifest
 from auto_release.orchestrator import db
@@ -26,6 +26,7 @@ dp = Dispatcher()
 settings = Settings()
 
 DELIVER_SECONDS = 3
+MAX_EVENT_ATTEMPTS = 10
 
 
 def approval_keyboard(release_id: int) -> InlineKeyboardMarkup:
@@ -36,8 +37,19 @@ def approval_keyboard(release_id: int) -> InlineKeyboardMarkup:
     ]])
 
 
+def incident_keyboard(release_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Продолжить", callback_data=f"retry:{release_id}"),
+        InlineKeyboardButton(text="Прервать", callback_data=f"abort:{release_id}"),
+    ]])
+
+
 def _authorized(user_id: int) -> bool:
     return not settings.approver_ids or user_id in settings.approver_ids
+
+
+def _chat_ok(chat_id: int) -> bool:
+    return str(chat_id) == settings.telegram_chat_id
 
 
 @dp.message(Command("start"))
@@ -73,6 +85,8 @@ async def cmd_history(message: Message) -> None:
 
 @dp.message(Command("compose"))
 async def cmd_compose(message: Message) -> None:
+    if not _chat_ok(message.chat.id):
+        return
     if not _authorized(message.from_user.id):
         await message.answer("Нет прав на запуск сбора состава.")
         return
@@ -83,11 +97,14 @@ async def cmd_compose(message: Message) -> None:
     await message.answer("Сбор состава поставлен в очередь (занимает ~2 минуты).")
 
 
-@dp.callback_query(F.data.regexp(r"^(approve|postpone|cancel):\d+$"))
+@dp.callback_query(F.data.regexp(r"^(approve|postpone|cancel|abort|retry):\d+$"))
 async def on_decision(callback: CallbackQuery) -> None:
     kind, release_id_s = callback.data.split(":")
     release_id = int(release_id_s)
     user = callback.from_user
+    if not _chat_ok(callback.message.chat.id):
+        await callback.answer("Команды принимаются только в чате релизов.", show_alert=True)
+        return
     if not _authorized(user.id):
         await callback.answer("Нет прав на подтверждение релиза.", show_alert=True)
         return
@@ -96,23 +113,34 @@ async def on_decision(callback: CallbackQuery) -> None:
         author_id=user.id, author_name=user.full_name,
     )
     await callback.answer("Команда принята.")
-    labels = {"approve": "Выпустить", "postpone": "Отложить", "cancel": "Отменить"}
-    await callback.message.edit_text(
-        callback.message.text + f"\n\nРешение: {labels[kind]} ({user.full_name}). Обрабатывается…",
-        reply_markup=None,
-    )
+    labels = {
+        "approve": "Выпустить", "postpone": "Отложить", "cancel": "Отменить",
+        "abort": "Прервать", "retry": "Продолжить",
+    }
+    try:
+        await callback.message.edit_text(
+            callback.message.text + f"\n\nРешение: {labels[kind]} ({user.full_name}). Обрабатывается…",
+            reply_markup=None,
+        )
+    except TelegramAPIError as exc:
+        log.warning("не удалось обновить карточку решения: %s", exc)
 
 
 async def deliver_events(bot: Bot) -> None:
     while True:
-        try:
-            for event in db.undelivered_events(settings.database_url):
+        for event in db.undelivered_events(settings.database_url):
+            try:
                 await deliver_one(bot, event)
                 db.mark_delivered(settings.database_url, event["id"])
-        except TelegramAPIError as exc:
-            log.warning("доставка событий недоступна (бот не в чате?): %s", exc)
-        except Exception:
-            log.exception("ошибка доставки событий")
+            except Exception as exc:  # noqa: BLE001 — одно событие не блокирует очередь
+                attempts = db.bump_event_attempt(settings.database_url, event["id"])
+                if attempts >= MAX_EVENT_ATTEMPTS:
+                    log.error("событие %s (%s) не доставлено за %d попыток — dead-letter: %s",
+                              event["id"], event["kind"], attempts, exc)
+                    db.mark_delivered(settings.database_url, event["id"])
+                else:
+                    log.warning("доставка события %s (%s), попытка %d: %s",
+                                event["id"], event["kind"], attempts, exc)
         await asyncio.sleep(DELIVER_SECONDS)
 
 
@@ -124,6 +152,9 @@ async def deliver_one(bot: Bot, event: dict) -> None:
 
     if kind == "composition_ready":
         release = db.get_release(settings.database_url, release_id)
+        if release is None:
+            log.warning("событие composition_ready: релиз %s не найден", release_id)
+            return
         manifest = Manifest.model_validate(release["manifest"])
         await bot.send_message(
             chat_id, composition_card(release_id, manifest),
@@ -131,6 +162,9 @@ async def deliver_one(bot: Bot, event: dict) -> None:
         )
     elif kind == "released":
         release = db.get_release(settings.database_url, release_id)
+        if release is None:
+            log.warning("событие released: релиз %s не найден", release_id)
+            return
         manifest = Manifest.model_validate(release["manifest"])
         await bot.send_message(
             chat_id,
@@ -158,6 +192,39 @@ async def deliver_one(bot: Bot, event: dict) -> None:
             chat_id,
             f"Команда {payload.get('kind')} к релизу #{release_id} отклонена "
             f"(статус {payload.get('status')}).",
+        )
+    elif kind == "gate_blocked":
+        bad = [g for g in payload.get("gates", []) if g["gate"] != "success"]
+        lines = [f"Релиз #{release_id} заблокирован: gate не success (строгая политика).", ""]
+        lines += [f"• {g['repo']}: {g['gate']} {g['web_url']}" for g in bad]
+        lines += ["", "Релиз не выпущен. После исправления gate — /compose."]
+        await bot.send_message(chat_id, "\n".join(lines)[:TG_LIMIT])
+    elif kind == "manifest_stale":
+        stale = ", ".join(payload.get("stale", []))
+        await bot.send_message(
+            chat_id,
+            f"Релиз #{release_id}: головы веток ушли вперёд ({stale}) — манифест устарел, "
+            "релиз заблокирован. Запустите /compose для нового состава.",
+        )
+    elif kind == "wave_failed":
+        await bot.send_message(
+            chat_id,
+            f"Релиз #{release_id}: шаг «{payload.get('step')}» ({payload.get('repo')}) упал: "
+            f"{payload.get('error')}. Волна остановлена (INCIDENT).",
+            reply_markup=incident_keyboard(release_id),
+        )
+    elif kind == "wave_stalled":
+        await bot.send_message(
+            chat_id,
+            f"Релиз #{release_id}: волна не прогрессирует {payload.get('minutes')} мин — "
+            "INCIDENT. Проверьте CI/сеть.",
+            reply_markup=incident_keyboard(release_id),
+        )
+    elif kind == "aborted":
+        await bot.send_message(
+            chat_id,
+            f"Релиз #{release_id} прерван оператором ({payload.get('author')}) "
+            f"из статуса {payload.get('from')}.",
         )
     else:
         log.warning("неизвестное событие %s", kind)

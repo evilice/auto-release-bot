@@ -2,6 +2,7 @@ services:
   db:
     image: postgres:16-alpine
     container_name: auto-release-db
+    restart: unless-stopped
     environment:
       POSTGRES_DB: auto_release
       POSTGRES_USER: auto_release
@@ -16,7 +17,8 @@ services:
       timeout: 3s
       retries: 10
 
-  # orchestrator и bot подключаются здесь в M2 (образы собираются из корня репо)
+  # orchestrator и bot живут в systemd user-units (~/projects/TU/auto-release/deploy/systemd/):
+  # им нужны локальные git-клоны и .env из корня репо, контейнеризация — после M4.
 
 volumes:
   auto_release_pgdata:

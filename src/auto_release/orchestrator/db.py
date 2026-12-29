@@ -28,6 +28,17 @@ CREATE TABLE IF NOT EXISTS release_item (
     data JSONB NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS wave_step (
+    id BIGSERIAL PRIMARY KEY,
+    release_id BIGINT NOT NULL REFERENCES release(id),
+    step_no INT NOT NULL,
+    repo TEXT NOT NULL,
+    action TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    detail TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS command (
     id BIGSERIAL PRIMARY KEY,
     release_id BIGINT,
@@ -48,6 +59,7 @@ CREATE TABLE IF NOT EXISTS event (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     delivered_at TIMESTAMPTZ
 );
+ALTER TABLE event ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS audit (
     id BIGSERIAL PRIMARY KEY,
@@ -94,18 +106,24 @@ def save_manifest(database_url: str, manifest_json: str, items: list[dict]) -> i
     return release_id
 
 
-def set_status(database_url: str, release_id: int, target: ReleaseState) -> None:
+def set_status(database_url: str, release_id: int, target: ReleaseState) -> bool:
+    """Атомарный переход: UPDATE только из ожидаемого статуса. False — гонка."""
     with psycopg.connect(database_url) as conn:
-        current = conn.execute(
+        row = conn.execute(
             "SELECT status FROM release WHERE id = %s", (release_id,)
-        ).fetchone()[0]
+        ).fetchone()
+        if row is None:
+            return False
+        current = row[0]
         if not can_transition(ReleaseState(current), target):
             raise ValueError(f"недопустимый переход {current} → {target} (release {release_id})")
-        conn.execute(
-            "UPDATE release SET status = %s, updated_at = now() WHERE id = %s",
-            (target, release_id),
-        )
+        updated = conn.execute(
+            "UPDATE release SET status = %s, updated_at = now() "
+            "WHERE id = %s AND status = %s RETURNING id",
+            (target, release_id, current),
+        ).fetchone()
         conn.commit()
+    return updated is not None
 
 
 def mark_simulation(database_url: str, release_id: int) -> None:
@@ -117,14 +135,15 @@ def mark_simulation(database_url: str, release_id: int) -> None:
 def get_release(database_url: str, release_id: int) -> dict | None:
     with psycopg.connect(database_url) as conn:
         row = conn.execute(
-            "SELECT id, status, simulation, manifest, created_at FROM release WHERE id = %s",
+            "SELECT id, status, simulation, manifest, created_at, updated_at "
+            "FROM release WHERE id = %s",
             (release_id,),
         ).fetchone()
     if row is None:
         return None
     return {
         "id": row[0], "status": row[1], "simulation": row[2],
-        "manifest": row[3], "created_at": str(row[4]),
+        "manifest": row[3], "created_at": str(row[4]), "updated_at": str(row[5]),
     }
 
 
@@ -198,6 +217,58 @@ def finish_command(database_url: str, command_id: int, status: str = "done") -> 
         conn.commit()
 
 
+def claim_command(database_url: str, command_id: int) -> bool:
+    """Атомарно забрать команду в работу (защита от двух инстансов)."""
+    with psycopg.connect(database_url) as conn:
+        row = conn.execute(
+            "UPDATE command SET status = 'processing' WHERE id = %s AND status = 'pending' "
+            "RETURNING id",
+            (command_id,),
+        ).fetchone()
+        conn.commit()
+    return row is not None
+
+
+def save_wave_steps(database_url: str, release_id: int, steps: list[dict]) -> None:
+    """Персистентный план волны; повторный вызов не дублирует шаги."""
+    with psycopg.connect(database_url) as conn:
+        count = conn.execute(
+            "SELECT count(*) FROM wave_step WHERE release_id = %s", (release_id,)
+        ).fetchone()[0]
+        if count:
+            return
+        for no, step in enumerate(steps, 1):
+            conn.execute(
+                "INSERT INTO wave_step (release_id, step_no, repo, action) "
+                "VALUES (%s, %s, %s, %s)",
+                (release_id, no, step["repo"], step["step"]),
+            )
+        conn.commit()
+
+
+def wave_steps(database_url: str, release_id: int) -> list[dict]:
+    with psycopg.connect(database_url) as conn:
+        rows = conn.execute(
+            "SELECT id, step_no, repo, action, status, detail, updated_at "
+            "FROM wave_step WHERE release_id = %s ORDER BY step_no",
+            (release_id,),
+        ).fetchall()
+    return [
+        {"id": r[0], "step_no": r[1], "repo": r[2], "step": r[3],
+         "status": r[4], "detail": r[5], "updated_at": str(r[6])}
+        for r in rows
+    ]
+
+
+def set_step_status(database_url: str, step_id: int, status: str, detail: str = "") -> None:
+    with psycopg.connect(database_url) as conn:
+        conn.execute(
+            "UPDATE wave_step SET status = %s, detail = %s, updated_at = now() WHERE id = %s",
+            (status, detail, step_id),
+        )
+        conn.commit()
+
+
 def emit_event(
     database_url: str, kind: str, release_id: int | None = None, payload: dict | None = None
 ) -> int:
@@ -213,10 +284,23 @@ def emit_event(
 def undelivered_events(database_url: str) -> list[dict]:
     with psycopg.connect(database_url) as conn:
         rows = conn.execute(
-            "SELECT id, release_id, kind, payload FROM event "
+            "SELECT id, release_id, kind, payload, attempts FROM event "
             "WHERE delivered_at IS NULL ORDER BY id"
         ).fetchall()
-    return [{"id": r[0], "release_id": r[1], "kind": r[2], "payload": r[3]} for r in rows]
+    return [
+        {"id": r[0], "release_id": r[1], "kind": r[2], "payload": r[3], "attempts": r[4]}
+        for r in rows
+    ]
+
+
+def bump_event_attempt(database_url: str, event_id: int) -> int:
+    with psycopg.connect(database_url) as conn:
+        row = conn.execute(
+            "UPDATE event SET attempts = attempts + 1 WHERE id = %s RETURNING attempts",
+            (event_id,),
+        ).fetchone()
+        conn.commit()
+    return row[0]
 
 
 def mark_delivered(database_url: str, event_id: int) -> None:

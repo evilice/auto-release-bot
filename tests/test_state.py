@@ -26,6 +26,15 @@ def test_incident_recovery():
     assert can_transition(ReleaseState.INCIDENT, ReleaseState.ABORTED)
 
 
+def test_gate_block_and_abort():
+    assert can_transition(ReleaseState.COMPOSING, ReleaseState.BLOCKED)
+    assert can_transition(ReleaseState.AWAITING_APPROVAL, ReleaseState.BLOCKED)
+    for s in (ReleaseState.AWAITING_APPROVAL, ReleaseState.APPROVED,
+              ReleaseState.EXECUTING, ReleaseState.VERIFYING):
+        assert can_transition(s, ReleaseState.ABORTED), s
+    assert not can_transition(ReleaseState.BLOCKED, ReleaseState.EXECUTING)
+
+
 def test_full_cycle_path():
     path = [
         ReleaseState.COMPOSING, ReleaseState.COMPLETENESS, ReleaseState.IMPACT,

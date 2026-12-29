@@ -40,7 +40,9 @@ TRANSITIONS: dict[ReleaseState, set[ReleaseState]] = {
     ReleaseState.COMPOSING: {
         ReleaseState.COMPLETENESS,
         ReleaseState.AWAITING_APPROVAL,  # упрощённый режим M2: gate из CI
+        ReleaseState.BLOCKED,  # строгий gate (D-016): красный/отсутствует
         ReleaseState.INCIDENT,
+        ReleaseState.ABORTED,
     },
     ReleaseState.COMPLETENESS: {ReleaseState.IMPACT, ReleaseState.INCIDENT},
     ReleaseState.IMPACT: {ReleaseState.TEST_PLAN, ReleaseState.INCIDENT},
@@ -55,16 +57,19 @@ TRANSITIONS: dict[ReleaseState, set[ReleaseState]] = {
         ReleaseState.APPROVED,
         ReleaseState.POSTPONED,
         ReleaseState.CANCELLED,
+        ReleaseState.BLOCKED,  # ре-валидация на approve: головы ушли / gate покраснел
+        ReleaseState.ABORTED,
     },
-    ReleaseState.APPROVED: {ReleaseState.EXECUTING, ReleaseState.INCIDENT},
-    ReleaseState.EXECUTING: {ReleaseState.VERIFYING, ReleaseState.INCIDENT},
+    ReleaseState.APPROVED: {ReleaseState.EXECUTING, ReleaseState.INCIDENT, ReleaseState.ABORTED},
+    ReleaseState.EXECUTING: {ReleaseState.VERIFYING, ReleaseState.INCIDENT, ReleaseState.ABORTED},
     ReleaseState.VERIFYING: {
         ReleaseState.NOTIFYING,
         ReleaseState.RELEASED,  # упрощённый режим M2: симуляция
         ReleaseState.INCIDENT,
+        ReleaseState.ABORTED,
     },
-    ReleaseState.NOTIFYING: {ReleaseState.ARCHIVING, ReleaseState.INCIDENT},
-    ReleaseState.ARCHIVING: {ReleaseState.RELEASED, ReleaseState.INCIDENT},
+    ReleaseState.NOTIFYING: {ReleaseState.ARCHIVING, ReleaseState.INCIDENT, ReleaseState.ABORTED},
+    ReleaseState.ARCHIVING: {ReleaseState.RELEASED, ReleaseState.INCIDENT, ReleaseState.ABORTED},
     ReleaseState.INCIDENT: {
         ReleaseState.EXECUTING,  # retry
         ReleaseState.ABORTED,

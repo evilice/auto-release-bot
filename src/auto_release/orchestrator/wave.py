@@ -23,27 +23,35 @@ def steps_for(role: str) -> list[str]:
     return APP_STEPS
 
 
-def simulate_wave(manifest: Manifest) -> list[dict]:
-    """Возвращает лог шагов волны; ничего не исполняет во внешних системах."""
-    trace: list[dict] = []
-    changed = manifest.with_changes
+def plan_wave(manifest: Manifest, contour: str | None = None) -> list[dict]:
+    """План шагов волны в порядке исполнения; contour — фильтр (M3: только A)."""
+    changed = [
+        i for i in manifest.with_changes if contour is None or i.contour == contour
+    ]
     apps = [i for i in changed if i.role == "app"]
     shells = [i for i in changed if i.role == "shell"]
     standalone = [i for i in changed if i.role == "standalone"]
 
+    steps: list[dict] = []
     for item in standalone:
         for step in steps_for(item.role):
-            trace.append({"repo": item.repo, "step": step, "mode": "simulation"})
+            steps.append({"repo": item.repo, "step": step})
     for item in apps:
         for step in steps_for(item.role):
-            trace.append({"repo": item.repo, "step": step, "mode": "simulation"})
+            steps.append({"repo": item.repo, "step": step})
     if apps:
-        trace.append({
+        steps.append({
             "repo": "*", "step": "ожидание success deploy-prod всех app-ов (правило волны)",
-            "mode": "simulation",
         })
     for item in shells:
         for step in steps_for(item.role):
-            trace.append({"repo": item.repo, "step": step, "mode": "simulation"})
-    log.info("симуляция волны: %d шагов по %d репо", len(trace), len(changed))
+            steps.append({"repo": item.repo, "step": step})
+    return steps
+
+
+def simulate_wave(manifest: Manifest) -> list[dict]:
+    """Возвращает лог шагов волны; ничего не исполняет во внешних системах."""
+    trace = [dict(s, mode="simulation") for s in plan_wave(manifest)]
+    log.info("симуляция волны: %d шагов по %d репо",
+             len(trace), len(manifest.with_changes))
     return trace
