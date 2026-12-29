@@ -67,20 +67,21 @@ def evaluate_gate(settings: Settings, manifest: Manifest) -> tuple[bool, list[di
         client.close()
 
 
-def run_compose_cycle(settings: Settings, trigger: str) -> int | None:
+def run_compose_cycle(settings: Settings, trigger: str, contour: str | None = None) -> int | None:
     url = settings.database_url
-    active = db.active_release(url)
+    active = db.active_release(url, contour=contour)
     if active:
         log.info("активный релиз %s (%s) — новый цикл не запускается", active["id"], active["status"])
         db.emit_event(url, "compose_skipped", active["id"],
-                      {"reason": "active_release", "trigger": trigger})
+                      {"reason": "active_release", "trigger": trigger, "contour": contour})
         return None
 
-    heads = sync.sync_all(settings.clones_dir)
+    specs = [s for s in REGISTRY if contour is None or s.contour == contour]
+    heads = {s.full_path: sync.sync_repo(s, settings.clones_dir) for s in specs}
     client = GitlabClient(settings.gitlab_url, settings.gitlab_token)
     manifest = Manifest(created_at=datetime.now(UTC).isoformat(timespec="seconds"))
     try:
-        for spec in REGISTRY:
+        for spec in specs:
             head_sha = heads.get(spec.full_path) or client.branch_head(
                 spec.full_path, spec.working_branch)["commit"]["id"]
             manifest.items.append(compose_item(client, spec, settings.clones_dir, head_sha))
@@ -98,6 +99,7 @@ def run_compose_cycle(settings: Settings, trigger: str) -> int | None:
 
     release_id = db.save_manifest(
         url, manifest.model_dump_json(), [i.model_dump() for i in manifest.items],
+        contour=contour or "",
     )
     report = render_report(manifest, {})
     var_dir = Path("var")
@@ -175,7 +177,10 @@ def handle_command(settings: Settings, cmd: dict) -> None:
     if kind == "compose":
         db.add_audit(url, "compose", author_id=cmd["author_id"],
                      author_name=cmd["author_name"], details="ручной запуск")
-        run_compose_cycle(settings, trigger="manual")
+        contour = (cmd.get("payload") or {}).get("contour")
+        contours = [contour] if contour in ("A", "B") else ["A", "B"]
+        for c in contours:
+            run_compose_cycle(settings, trigger="manual", contour=c)
         db.finish_command(url, cmd["id"])
         return
 
@@ -239,11 +244,9 @@ def handle_command(settings: Settings, cmd: dict) -> None:
     db.finish_command(url, cmd["id"])
 
 
-def resume_and_watch(settings: Settings) -> None:
-    """Resume EXECUTING после рестарта; watchdog зависшей волны → INCIDENT."""
+def _resume_one(settings: Settings, active: dict) -> None:
     url = settings.database_url
-    active = db.active_release(url)
-    if not active or active["status"] != ReleaseState.EXECUTING:
+    if active["status"] != ReleaseState.EXECUTING:
         return
     steps = db.wave_steps(url, active["id"])
     last = max((s["updated_at"] for s in steps), default=active["updated_at"])
@@ -257,8 +260,20 @@ def resume_and_watch(settings: Settings) -> None:
     execute_wave(settings, active["id"], Manifest.model_validate(active["manifest"]))
 
 
-def already_composed_today(settings: Settings) -> bool:
-    latest = db.latest_release(settings.database_url)
+def resume_and_watch(settings: Settings) -> None:
+    """Resume EXECUTING после рестарта; watchdog зависшей волны → INCIDENT.
+
+    M3: контуры независимы — проверяем активный релиз каждого контура.
+    """
+    url = settings.database_url
+    for contour in ("A", "B"):
+        active = db.active_release(url, contour=contour)
+        if active:
+            _resume_one(settings, active)
+
+
+def already_composed_today(settings: Settings, contour: str | None = None) -> bool:
+    latest = db.latest_release(settings.database_url, contour=contour)
     if not latest:
         return False
     created = datetime.fromisoformat(latest["created_at"])
@@ -283,8 +298,10 @@ def main() -> None:
                     handle_command(settings, cmd)
             resume_and_watch(settings)
             now = datetime.now()
-            if (now.hour, now.minute) >= (hour, minute) and not already_composed_today(settings):
-                run_compose_cycle(settings, trigger="schedule")
+            if (now.hour, now.minute) >= (hour, minute):
+                for contour in ("A", "B"):
+                    if not already_composed_today(settings, contour=contour):
+                        run_compose_cycle(settings, trigger="schedule", contour=contour)
         except Exception:
             log.exception("ошибка цикла дирижёра")
         time.sleep(POLL_SECONDS)

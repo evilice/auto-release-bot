@@ -195,6 +195,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Сбор состава релиза (read-only)")
     parser.add_argument("--skip-db", action="store_true", help="не сохранять манифест в БД")
     parser.add_argument("--skip-sync", action="store_true", help="пропустить fetch клонов (Ф1)")
+    parser.add_argument("--contour", choices=["A", "B"], default=None,
+                        help="только контур A или B (M3: контуры независимы)")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -202,9 +204,11 @@ def main() -> None:
     if not settings.gitlab_token:
         raise SystemExit("GITLAB_TOKEN не задан")
 
+    specs = [s for s in REGISTRY if args.contour is None or s.contour == args.contour]
+
     if not args.skip_db:
         db.ensure_schema(settings.database_url)
-        active = db.active_release(settings.database_url)
+        active = db.active_release(settings.database_url, contour=args.contour)
         if active:
             raise SystemExit(
                 f"активный релиз #{active['id']} ({active['status']}) — сбор состава заблокирован"
@@ -213,12 +217,12 @@ def main() -> None:
     if args.skip_sync:
         heads = {}
     else:
-        heads = sync.sync_all(settings.clones_dir)
+        heads = {s.full_path: sync.sync_repo(s, settings.clones_dir) for s in specs}
 
     client = GitlabClient(settings.gitlab_url, settings.gitlab_token)
     manifest = Manifest(created_at=datetime.now(UTC).isoformat(timespec="seconds"))
     try:
-        for spec in REGISTRY:
+        for spec in specs:
             head_sha = heads.get(spec.full_path) or client.branch_head(
                 spec.full_path, spec.working_branch
             )["commit"]["id"]
@@ -235,6 +239,7 @@ def main() -> None:
             settings.database_url,
             manifest.model_dump_json(),
             [i.model_dump() for i in manifest.items],
+            contour=args.contour or "",
         )
 
     var_dir = Path("var")

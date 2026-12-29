@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS release (
 ALTER TABLE release ADD COLUMN IF NOT EXISTS simulation BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE release ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 ALTER TABLE release ADD COLUMN IF NOT EXISTS chat_message_id BIGINT;
+ALTER TABLE release ADD COLUMN IF NOT EXISTS contour TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS release_item (
     id BIGSERIAL PRIMARY KEY,
@@ -79,11 +80,13 @@ def ensure_schema(database_url: str) -> None:
         conn.commit()
 
 
-def save_manifest(database_url: str, manifest_json: str, items: list[dict]) -> int:
+def save_manifest(
+    database_url: str, manifest_json: str, items: list[dict], contour: str = ""
+) -> int:
     with psycopg.connect(database_url) as conn:
         row = conn.execute(
-            "INSERT INTO release (status, manifest) VALUES (%s, %s::jsonb) RETURNING id",
-            (ReleaseState.COMPOSING, manifest_json),
+            "INSERT INTO release (status, manifest, contour) VALUES (%s, %s::jsonb, %s) RETURNING id",
+            (ReleaseState.COMPOSING, manifest_json, contour),
         ).fetchone()
         release_id = row[0]
         for item in items:
@@ -135,7 +138,7 @@ def mark_simulation(database_url: str, release_id: int) -> None:
 def get_release(database_url: str, release_id: int) -> dict | None:
     with psycopg.connect(database_url) as conn:
         row = conn.execute(
-            "SELECT id, status, simulation, manifest, created_at, updated_at "
+            "SELECT id, status, simulation, manifest, created_at, updated_at, contour "
             "FROM release WHERE id = %s",
             (release_id,),
         ).fetchone()
@@ -144,25 +147,41 @@ def get_release(database_url: str, release_id: int) -> dict | None:
     return {
         "id": row[0], "status": row[1], "simulation": row[2],
         "manifest": row[3], "created_at": str(row[4]), "updated_at": str(row[5]),
+        "contour": row[6],
     }
 
 
-def latest_release(database_url: str) -> dict | None:
+def latest_release(database_url: str, contour: str | None = None) -> dict | None:
     with psycopg.connect(database_url) as conn:
-        row = conn.execute(
-            "SELECT id FROM release ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+        if contour is None:
+            row = conn.execute(
+                "SELECT id FROM release ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT id FROM release WHERE contour = %s ORDER BY id DESC LIMIT 1",
+                (contour,),
+            ).fetchone()
     return get_release(database_url, row[0]) if row else None
 
 
-def active_release(database_url: str) -> dict | None:
-    """Релиз в нетерминальном состоянии (lock контура — один активный цикл)."""
+def active_release(database_url: str, contour: str | None = None) -> dict | None:
+    """Релиз в нетерминальном состоянии. contour=None — глобальный lock (legacy);
+    contour задан — per-contour lock (M3: контуры независимы, D-017)."""
     with psycopg.connect(database_url) as conn:
-        row = conn.execute(
-            "SELECT id FROM release WHERE status NOT IN "
-            "('released', 'postponed', 'cancelled', 'aborted', 'blocked') "
-            "ORDER BY id DESC LIMIT 1"
-        ).fetchone()
+        if contour is None:
+            row = conn.execute(
+                "SELECT id FROM release WHERE status NOT IN "
+                "('released', 'postponed', 'cancelled', 'aborted', 'blocked') "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT id FROM release WHERE contour = %s AND status NOT IN "
+                "('released', 'postponed', 'cancelled', 'aborted', 'blocked') "
+                "ORDER BY id DESC LIMIT 1",
+                (contour,),
+            ).fetchone()
     return get_release(database_url, row[0]) if row else None
 
 
