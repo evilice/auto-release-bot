@@ -33,6 +33,7 @@ class RepoItem(BaseModel):
 class Manifest(BaseModel):
     created_at: str
     items: list[RepoItem] = Field(default_factory=list)
+    impact: dict = Field(default_factory=dict)
 
     @property
     def with_changes(self) -> list[RepoItem]:

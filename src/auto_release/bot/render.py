@@ -1,6 +1,7 @@
 """Рендер сообщений бота из манифеста (без сетевых вызовов)."""
 
 from auto_release.core.models import Manifest
+from auto_release.orchestrator.impact import card_impact
 
 TG_LIMIT = 4000
 
@@ -28,6 +29,7 @@ def composition_card(release_id: int, manifest: Manifest) -> str:
     if errors:
         lines.append("")
         lines.append("Ошибки сбора: " + ", ".join(i.repo for i in errors))
+    lines += card_impact(manifest.impact)
     lines += ["", "Подтвердите выпуск кнопкой ниже."]
     text = "\n".join(lines)
     return text[:TG_LIMIT]

@@ -18,6 +18,7 @@ from auto_release.core.state import TERMINAL, ReleaseState
 from auto_release.gitlab import GitlabClient
 from auto_release.orchestrator import db, sync, wave
 from auto_release.orchestrator.compose import compose_item, render_report, select_gate
+from auto_release.orchestrator.impact import build_impact
 
 log = logging.getLogger("orchestrator")
 
@@ -97,6 +98,7 @@ def run_compose_cycle(settings: Settings, trigger: str, contour: str | None = No
             item.gate_status = by_repo[item.repo]["gate"]
             item.gate_web_url = by_repo[item.repo]["web_url"]
 
+    manifest.impact = build_impact(manifest)
     release_id = db.save_manifest(
         url, manifest.model_dump_json(), [i.model_dump() for i in manifest.items],
         contour=contour or "",
