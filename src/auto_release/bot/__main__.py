@@ -5,9 +5,11 @@
 
 import asyncio
 import logging
+import socket
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramAPIError
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -161,9 +163,17 @@ async def deliver_one(bot: Bot, event: dict) -> None:
         log.warning("неизвестное событие %s", kind)
 
 
-async def on_startup(bot: Bot) -> None:
+async def run() -> None:
+    if not settings.telegram_bot_token or not settings.telegram_chat_id:
+        log.error("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не заданы — заполните .env")
+        return
+    session = AiohttpSession()
+    # IPv6 до api.telegram.org с машины sp не работает (VPN маршрутизирует только IPv4)
+    session._connector_init["family"] = socket.AF_INET
+    bot = Bot(token=settings.telegram_bot_token, session=session)
     db.ensure_schema(settings.database_url)
     asyncio.create_task(deliver_events(bot))
+    log.info("бот запущен (long polling), чат %s", settings.telegram_chat_id)
     try:
         await bot.send_message(
             settings.telegram_chat_id,
@@ -171,18 +181,18 @@ async def on_startup(bot: Bot) -> None:
             "симуляция волны. Реальные деплои — M3/M4.",
         )
     except TelegramAPIError as exc:
-        log.warning("стартовое сообщение не доставлено (бот не в чате?): %s", exc)
-
-
-async def run() -> None:
-    if not settings.telegram_bot_token or not settings.telegram_chat_id:
-        log.error("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не заданы — заполните .env")
-        return
-    bot = Bot(token=settings.telegram_bot_token)
-    dp.startup.register(on_startup)
-    log.info("бот запущен (long polling), чат %s", settings.telegram_chat_id)
+        log.warning("стартовое сообщение не доставлено (сеть/бот не в чате?): %s", exc)
+    delay = 5
     try:
-        await dp.start_polling(bot)
+        while True:
+            try:
+                await dp.start_polling(bot)
+                break
+            except (TelegramNetworkError, OSError) as exc:
+                # api.telegram.org с машины sp доступен нестабильно — не падаем, ждём сеть
+                log.warning("polling недоступен: %s — повтор через %dс", exc, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
     finally:
         await bot.session.close()
 
