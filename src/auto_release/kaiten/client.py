@@ -25,3 +25,6 @@ class KaitenClient:
 
     def current_user(self) -> dict:
         return self._get("/users/current")
+
+    def card(self, card_id: str) -> dict:
+        return self._get(f"/cards/{card_id}")

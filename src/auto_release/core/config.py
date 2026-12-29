@@ -17,6 +17,8 @@ class Settings(BaseSettings):
 
     release_time: str = "09:00"
 
+    clones_dir: str = "/home/sp/projects/TU"
+
     @property
     def approver_ids(self) -> set[int]:
         return {int(x) for x in self.telegram_approver_ids.split(",") if x.strip()}

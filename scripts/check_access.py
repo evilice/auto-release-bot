@@ -57,7 +57,7 @@ def check_kaiten(settings: Settings) -> bool:
         user = client.current_user()
         print(f"Kaiten: user={user.get('username')} id={user.get('id')}")
         return True
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — диагностический скрипт репортит любой сбой
         print(f"Kaiten: ОШИБКА — {exc}")
         return False
     finally:

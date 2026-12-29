@@ -33,5 +33,13 @@ docker compose -f deploy/docker-compose.yml up -d db
 .venv/bin/pytest
 ```
 
+Сбор состава релиза (M1, read-only, фазы Ф1–Ф2):
+
+```bash
+.venv/bin/python -m auto_release.orchestrator.compose
+# отчёт: var/compose-<timestamp>.md, манифест в БД (release/release_item)
+# --skip-db — без сохранения, --skip-sync — без fetch клонов
+```
+
 Секреты — только в `.env` (не коммитится). Postgres проекта — 127.0.0.1:5434
 (кластеры 5432/5433 заняты другими проектами, не трогать).
