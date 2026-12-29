@@ -107,6 +107,8 @@ async def deliver_events(bot: Bot) -> None:
             for event in db.undelivered_events(settings.database_url):
                 await deliver_one(bot, event)
                 db.mark_delivered(settings.database_url, event["id"])
+        except TelegramAPIError as exc:
+            log.warning("доставка событий недоступна (бот не в чате?): %s", exc)
         except Exception:
             log.exception("ошибка доставки событий")
         await asyncio.sleep(DELIVER_SECONDS)
