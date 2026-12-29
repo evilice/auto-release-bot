@@ -1,39 +1,180 @@
+"""Telegram-бот (M2): карточки подтверждения, события дирижёра, команды.
+
+Запуск: python -m auto_release.bot
+"""
+
 import asyncio
 import logging
 
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from auto_release.bot.render import composition_card, history_text, released_text
 from auto_release.core import Settings
+from auto_release.core.models import Manifest
+from auto_release.orchestrator import db
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("bot")
 
 dp = Dispatcher()
+settings = Settings()
+
+DELIVER_SECONDS = 3
+
+
+def approval_keyboard(release_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Выпустить", callback_data=f"approve:{release_id}"),
+        InlineKeyboardButton(text="Отложить", callback_data=f"postpone:{release_id}"),
+        InlineKeyboardButton(text="Отменить", callback_data=f"cancel:{release_id}"),
+    ]])
+
+
+def _authorized(user_id: int) -> bool:
+    return not settings.approver_ids or user_id in settings.approver_ids
 
 
 @dp.message(Command("start"))
 async def cmd_start(message: Message) -> None:
     await message.answer(
-        "auto-release bot (скелет M0).\n"
-        "Команды: /status — текущий релиз.\n"
-        "Подтверждение релизов появится в M2."
+        "auto-release bot.\n"
+        "/status — текущий релиз\n"
+        "/history — последние релизы\n"
+        "/compose — собрать состав сейчас"
     )
 
 
 @dp.message(Command("status"))
 async def cmd_status(message: Message) -> None:
-    await message.answer("Активных релизов нет (скелет M0, state machine подключается в M2).")
+    release = db.latest_release(settings.database_url)
+    if not release:
+        await message.answer("Релизов ещё не было.")
+        return
+    manifest = Manifest.model_validate(release["manifest"])
+    sim = " (симуляция)" if release["simulation"] else ""
+    changed = ", ".join(i.repo for i in manifest.with_changes) or "нет"
+    await message.answer(
+        f"Релиз #{release['id']}: {release['status']}{sim}\n"
+        f"Создан: {release['created_at'][:16]}\n"
+        f"С изменениями: {changed}"
+    )
+
+
+@dp.message(Command("history"))
+async def cmd_history(message: Message) -> None:
+    await message.answer(history_text(db.history(settings.database_url)))
+
+
+@dp.message(Command("compose"))
+async def cmd_compose(message: Message) -> None:
+    if not _authorized(message.from_user.id):
+        await message.answer("Нет прав на запуск сбора состава.")
+        return
+    db.enqueue_command(
+        settings.database_url, "compose",
+        author_id=message.from_user.id, author_name=message.from_user.full_name,
+    )
+    await message.answer("Сбор состава поставлен в очередь (занимает ~2 минуты).")
+
+
+@dp.callback_query(F.data.regexp(r"^(approve|postpone|cancel):\d+$"))
+async def on_decision(callback: CallbackQuery) -> None:
+    kind, release_id_s = callback.data.split(":")
+    release_id = int(release_id_s)
+    user = callback.from_user
+    if not _authorized(user.id):
+        await callback.answer("Нет прав на подтверждение релиза.", show_alert=True)
+        return
+    db.enqueue_command(
+        settings.database_url, kind, release_id=release_id,
+        author_id=user.id, author_name=user.full_name,
+    )
+    await callback.answer("Команда принята.")
+    labels = {"approve": "Выпустить", "postpone": "Отложить", "cancel": "Отменить"}
+    await callback.message.edit_text(
+        callback.message.text + f"\n\nРешение: {labels[kind]} ({user.full_name}). Обрабатывается…",
+        reply_markup=None,
+    )
+
+
+async def deliver_events(bot: Bot) -> None:
+    while True:
+        try:
+            for event in db.undelivered_events(settings.database_url):
+                await deliver_one(bot, event)
+                db.mark_delivered(settings.database_url, event["id"])
+        except Exception:
+            log.exception("ошибка доставки событий")
+        await asyncio.sleep(DELIVER_SECONDS)
+
+
+async def deliver_one(bot: Bot, event: dict) -> None:
+    chat_id = settings.telegram_chat_id
+    kind = event["kind"]
+    release_id = event["release_id"]
+    payload = event["payload"]
+
+    if kind == "composition_ready":
+        release = db.get_release(settings.database_url, release_id)
+        manifest = Manifest.model_validate(release["manifest"])
+        await bot.send_message(
+            chat_id, composition_card(release_id, manifest),
+            reply_markup=approval_keyboard(release_id),
+        )
+    elif kind == "released":
+        release = db.get_release(settings.database_url, release_id)
+        manifest = Manifest.model_validate(release["manifest"])
+        await bot.send_message(
+            chat_id,
+            released_text(release_id, manifest, payload.get("simulation", False),
+                          payload.get("steps", 0)),
+        )
+    elif kind == "wave_progress":
+        repos = ", ".join(payload.get("repos", []))
+        await bot.send_message(
+            chat_id,
+            f"Релиз #{release_id}: волна ({payload.get('mode')}) — "
+            f"{payload.get('steps')} шагов по {repos}",
+        )
+    elif kind == "postponed":
+        await bot.send_message(chat_id, f"Релиз #{release_id} отложен ({payload.get('author')}).")
+    elif kind == "cancelled":
+        await bot.send_message(chat_id, f"Релиз #{release_id} отменён ({payload.get('author')}).")
+    elif kind == "no_changes":
+        await bot.send_message(chat_id, f"Релиз #{release_id}: изменений нет — сегодня без релиза.")
+    elif kind == "compose_skipped":
+        await bot.send_message(
+            chat_id, f"Сбор состава пропущен: уже есть активный релиз #{release_id}.")
+    elif kind == "command_rejected":
+        await bot.send_message(
+            chat_id,
+            f"Команда {payload.get('kind')} к релизу #{release_id} отклонена "
+            f"(статус {payload.get('status')}).",
+        )
+    else:
+        log.warning("неизвестное событие %s", kind)
+
+
+async def on_startup(bot: Bot) -> None:
+    db.ensure_schema(settings.database_url)
+    asyncio.create_task(deliver_events(bot))
+    await bot.send_message(
+        settings.telegram_chat_id,
+        "auto-release bot запущен (M2): карточки релизов с кнопками подтверждения, "
+        "симуляция волны. Реальные деплои — M3/M4.",
+    )
 
 
 async def run() -> None:
-    settings = Settings()
-    if not settings.telegram_bot_token:
-        log.error("TELEGRAM_BOT_TOKEN не задан — создайте бота через BotFather и заполните .env")
+    if not settings.telegram_bot_token or not settings.telegram_chat_id:
+        log.error("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID не заданы — заполните .env")
         return
     bot = Bot(token=settings.telegram_bot_token)
-    log.info("бот запущен (long polling)")
+    dp.startup.register(on_startup)
+    log.info("бот запущен (long polling), чат %s", settings.telegram_chat_id)
     try:
         await dp.start_polling(bot)
     finally:

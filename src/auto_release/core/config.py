@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     kaiten_token: str = ""
 
     telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
     telegram_approver_ids: str = ""
 
     database_url: str = "postgresql://auto_release:auto_release@127.0.0.1:5434/auto_release"
