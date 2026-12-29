@@ -7,6 +7,7 @@ import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -161,11 +162,14 @@ async def deliver_one(bot: Bot, event: dict) -> None:
 async def on_startup(bot: Bot) -> None:
     db.ensure_schema(settings.database_url)
     asyncio.create_task(deliver_events(bot))
-    await bot.send_message(
-        settings.telegram_chat_id,
-        "auto-release bot запущен (M2): карточки релизов с кнопками подтверждения, "
-        "симуляция волны. Реальные деплои — M3/M4.",
-    )
+    try:
+        await bot.send_message(
+            settings.telegram_chat_id,
+            "auto-release bot запущен (M2): карточки релизов с кнопками подтверждения, "
+            "симуляция волны. Реальные деплои — M3/M4.",
+        )
+    except TelegramAPIError as exc:
+        log.warning("стартовое сообщение не доставлено (бот не в чате?): %s", exc)
 
 
 async def run() -> None:
