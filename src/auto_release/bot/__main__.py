@@ -28,6 +28,8 @@ settings = Settings()
 DELIVER_SECONDS = 3
 MAX_EVENT_ATTEMPTS = 10
 
+SHELL_ALIASES = {"tudocs": "fe/core-tudocs", "gme": "fe/core-goods-manager-external"}
+
 
 def approval_keyboard(release_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
@@ -58,7 +60,8 @@ async def cmd_start(message: Message) -> None:
         "auto-release bot.\n"
         "/status — текущий релиз\n"
         "/history — последние релизы\n"
-        "/compose — собрать состав сейчас"
+        "/compose — собрать состав сейчас\n"
+        "/rollback <app-dir> <vX.Y.Z> [tudocs|gme] — откат модуля (с подтверждением)"
     )
 
 
@@ -95,6 +98,66 @@ async def cmd_compose(message: Message) -> None:
         author_id=message.from_user.id, author_name=message.from_user.full_name,
     )
     await message.answer("Сбор состава поставлен в очередь (занимает ~2 минуты).")
+
+
+@dp.message(Command("rollback"))
+async def cmd_rollback(message: Message) -> None:
+    if not _chat_ok(message.chat.id):
+        return
+    if not _authorized(message.from_user.id):
+        await message.answer("Нет прав на откат.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) not in (3, 4):
+        await message.answer(
+            "Формат: /rollback <app-dir> <vX.Y.Z> [tudocs|gme]\n"
+            "Пример: /rollback app-edo v0.7.45 tudocs"
+        )
+        return
+    app, version = parts[1], parts[2]
+    shell_key = parts[3] if len(parts) == 4 else "tudocs"
+    if shell_key not in SHELL_ALIASES:
+        await message.answer("Оболочка: tudocs или gme.")
+        return
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Подтвердить откат",
+                             callback_data=f"rbok:{app}:{version}:{shell_key}"),
+        InlineKeyboardButton(text="Отмена", callback_data="rbno"),
+    ]])
+    await message.answer(
+        f"Откат модуля {app} до {version} в оболочке {SHELL_ALIASES[shell_key]}.\n"
+        "Оболочка будет пересобрана и выложена на проде. Подтвердите:",
+        reply_markup=keyboard,
+    )
+
+
+@dp.callback_query(F.data.regexp(r"^rbok:[a-z0-9-]+:v[0-9.]+:(tudocs|gme)$|^rbno$"))
+async def on_rollback_decision(callback: CallbackQuery) -> None:
+    user = callback.from_user
+    if not _chat_ok(callback.message.chat.id):
+        await callback.answer("Команды принимаются только в чате релизов.", show_alert=True)
+        return
+    if not _authorized(user.id):
+        await callback.answer("Нет прав на откат.", show_alert=True)
+        return
+    if callback.data == "rbno":
+        decision = "Откат отменён"
+    else:
+        _, app, version, shell_key = callback.data.split(":")
+        db.enqueue_command(
+            settings.database_url, "rollback",
+            payload={"app": app, "version": version, "shell": SHELL_ALIASES[shell_key]},
+            author_id=user.id, author_name=user.full_name,
+        )
+        decision = "Откат подтверждён"
+    await callback.answer("Команда принята.")
+    try:
+        await callback.message.edit_text(
+            callback.message.text + f"\n\n{decision} ({user.full_name}).",
+            reply_markup=None,
+        )
+    except TelegramAPIError as exc:
+        log.warning("не удалось обновить карточку отката: %s", exc)
 
 
 @dp.callback_query(F.data.regexp(r"^(approve|postpone|cancel|abort|retry):\d+$"))
@@ -225,6 +288,27 @@ async def deliver_one(bot: Bot, event: dict) -> None:
             chat_id,
             f"Релиз #{release_id} прерван оператором ({payload.get('author')}) "
             f"из статуса {payload.get('from')}.",
+        )
+    elif kind == "rollback_started":
+        sim = " (симуляция)" if payload.get("simulation") else ""
+        await bot.send_message(
+            chat_id,
+            f"Откат{sim}: {payload.get('app')} → {payload.get('version')} "
+            f"в {payload.get('shell')} — запущен ({payload.get('author')}).",
+        )
+    elif kind == "rollback_done":
+        sim = " (симуляция)" if payload.get("simulation") else ""
+        lines = [(f"Откат{sim} завершён: {payload.get('app')} → {payload.get('version')} "
+                 f"в {payload.get('shell')} ({payload.get('author')}).")]
+        if payload.get("backup"):
+            lines.append(f"Бэкап прежнего состояния: {payload['backup']}")
+        await bot.send_message(chat_id, "\n".join(lines))
+    elif kind == "rollback_failed":
+        await bot.send_message(
+            chat_id,
+            f"Откат {payload.get('app')} → {payload.get('version')} "
+            f"({payload.get('shell')}) остановлен: {payload.get('error')}. "
+            "Дальше — вручную по runbook (docs/rollback-runbook.md).",
         )
     else:
         log.warning("неизвестное событие %s", kind)

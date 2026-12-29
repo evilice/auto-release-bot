@@ -12,10 +12,14 @@ ReleaseStop без force и без побочных эффектов; идемп
 import logging
 import time
 
+import httpx
+
 from auto_release.core.models import Manifest
 from auto_release.core.registry import REGISTRY
 from auto_release.gitlab import GitlabClient
+from auto_release.orchestrator import livebundle
 from auto_release.orchestrator.gitops import GitOps
+from auto_release.orchestrator.livebundle import PROD_URLS
 from auto_release.orchestrator.release import ReleaseStop
 from auto_release.orchestrator.wave import plan_wave
 
@@ -29,13 +33,15 @@ RUNNING = {"created", "pending", "running", "waiting_for_resource"}
 class WaveRunner:
     def __init__(self, client: GitlabClient, git: GitOps, dry_run: bool = True,
                  poll_seconds: int = 25, budget_seconds: int = 2400,
-                 clones_dir: str = "/home/sp/projects/TU") -> None:
+                 clones_dir: str = "/home/sp/projects/TU",
+                 http_factory=httpx.Client) -> None:
         self.client = client
         self.git = git
         self.dry_run = dry_run
         self.poll_seconds = poll_seconds
         self.budget_seconds = budget_seconds
         self.clones_dir = clones_dir
+        self.http_factory = http_factory
         self.ctx: dict[str, dict] = {}
         self.items: dict[str, object] = {}
 
@@ -69,8 +75,10 @@ class WaveRunner:
             self._wait_app_deploy(spec, item)
         elif action in ("build-prod", "deploy-prod", "smoke-test") and spec.role == "shell":
             self._wait_shell(spec, item, ctx.get("merge_sha", item.head_sha))
-        elif action in ("verify", "проверка живого бандла"):
-            self._verify(spec, item)
+        elif action == "verify":
+            self._verify_module(spec, item)
+        elif action == "проверка живого бандла":
+            self._verify_live_bundle()
         else:
             log.info("%s: шаг '%s' — без операции (учтён)", repo, action)
 
@@ -184,8 +192,48 @@ class WaveRunner:
         for repo in apps:
             self._wait_app_deploy(SPECS[repo], self.items[repo])
 
-    def _verify(self, spec, item) -> None:
+    def _verify_module(self, spec, item) -> None:
+        app_dir = spec.local_dir
+        version = item.version_candidate
         if self.dry_run:
-            log.info("[dry-run] %s: проверка живого бандла (version + APP_LINK_*)", spec.full_path)
+            log.info("[dry-run] %s: модуль /apps/%s/v%s/module.js доступен", spec.full_path,
+                     app_dir, version)
             return
-        log.info("%s: проверка живого бандла — отдельно (live-bundle verify, M3)", spec.full_path)
+        base = PROD_URLS["fe/core-tudocs"]
+        with self.http_factory() as http:
+            if not livebundle.verify_module(base, app_dir, version, http):
+                raise ReleaseStop(f"{spec.full_path}: модуль v{version} недоступен в S3")
+
+    def _wait_trigger_chain(self, shell_repo: str) -> None:
+        spec = SPECS[shell_repo]
+        deadline = time.monotonic() + self.budget_seconds
+        while True:
+            pipes = self.client.pipelines_for_ref(shell_repo, spec.prod_branch)
+            if not any(p["status"] in RUNNING for p in pipes):
+                return
+            if time.monotonic() >= deadline:
+                raise ReleaseStop(f"{shell_repo}: trigger-цепочка не завершилась за бюджет")
+            time.sleep(self.poll_seconds)
+
+    def _verify_live_bundle(self) -> None:
+        apps = {i.repo.split("/", 1)[1]: i.version_candidate
+                for i in self.items.values() if i.role == "app"}
+        if self.dry_run:
+            log.info("[dry-run] живой бандл обеих оболочек: version + APP_LINK_* для %s",
+                     ", ".join(apps))
+            return
+        for shell in PROD_URLS:
+            self._wait_trigger_chain(shell)
+        with self.http_factory() as http:
+            for shell, url in PROD_URLS.items():
+                item = self.items.get(shell)
+                expected_ver = item.version_candidate if item else None
+                res = livebundle.verify_shell(url, expected_ver, apps, http)
+                if not res["ok"]:
+                    time.sleep(self.poll_seconds)  # index.html может отдаваться из кеша
+                    res = livebundle.verify_shell(url, expected_ver, apps, http)
+                if not res["ok"]:
+                    raise ReleaseStop(f"{shell}: живой бандл не подтверждает версии: "
+                                      f"{'; '.join(res['mismatches'])}")
+                log.info("%s: живой бандл OK (%s, version=%s)", shell, res["bundle"],
+                         res["version"])

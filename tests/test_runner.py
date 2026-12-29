@@ -5,6 +5,7 @@ dry-run без записей, полная волна с фейками. Кра
 """
 
 import pytest
+from fakes import FakeHttp
 
 from auto_release.core.models import Manifest, RepoItem
 from auto_release.orchestrator.gitops import FakeGitOps
@@ -53,7 +54,7 @@ class FakeClient:
         return self.tag
 
     def pipelines_for_ref(self, fp, ref):
-        return [{"id": 10, "sha": self.head}]
+        return [{"id": 10, "sha": self.head, "status": "success"}]
 
     def pipeline_jobs(self, fp, pid):
         return [{"name": n, "status": self.job_status}
@@ -82,8 +83,9 @@ def _manifest():
     ])
 
 
-def _runner(client, git, dry_run=False):
-    r = WaveRunner(client, git, dry_run=dry_run, poll_seconds=0, budget_seconds=5)
+def _runner(client, git, dry_run=False, http=None):
+    r = WaveRunner(client, git, dry_run=dry_run, poll_seconds=0, budget_seconds=5,
+                   http_factory=(lambda: http) if http else FakeHttp)
     r.items = {i.repo: i for i in _manifest().with_changes}
     return r
 
@@ -153,3 +155,23 @@ def test_failed_build_stops():
     r = _runner(client, FakeGitOps())
     with pytest.raises(ReleaseStop, match="failed"):
         r.run_step("fe/app-edo", "deploy-prod")
+
+
+def test_module_verify_unavailable_stops():
+    r = _runner(FakeClient(), FakeGitOps(), http=FakeHttp(module_status=404))
+    with pytest.raises(ReleaseStop, match="недоступен"):
+        r.run_step("fe/app-edo", "verify")
+
+
+def test_live_bundle_ok():
+    r = _runner(FakeClient(), FakeGitOps())
+    r.run_step("fe/core-tudocs", "проверка живого бандла")
+
+
+def test_live_bundle_mismatch_stops():
+    http = FakeHttp(links={"APP_LINK_EDO": "/apps/app-edo/v0.7.45/module.js"})
+    r = _runner(FakeClient(), FakeGitOps(), http=http)
+    with pytest.raises(ReleaseStop, match="живой бандл не подтверждает"):
+        r.run_step("fe/core-tudocs", "проверка живого бандла")
+    # кеш: перечитал бандл хотя бы дважды
+    assert sum(u.endswith("index-abc.js") for u in http.requests) >= 2

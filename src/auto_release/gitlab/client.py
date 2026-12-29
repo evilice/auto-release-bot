@@ -122,6 +122,11 @@ class GitlabClient:
             f"?ref={quote(ref, safe='')}&order_by=id&sort=desc&per_page=20"
         )
 
+    def pipelines(self, full_path: str) -> list:
+        return self._get(
+            f"{self._project_path(full_path)}/pipelines?order_by=id&sort=desc&per_page=20"
+        )
+
     def pipeline_jobs(self, full_path: str, pipeline_id: int) -> list:
         return self._get(
             f"{self._project_path(full_path)}/pipelines/{pipeline_id}/jobs?per_page=100"

@@ -203,6 +203,38 @@ def execute_wave(settings: Settings, release_id: int, manifest: Manifest, author
     log.info("релиз %s: волна завершена (%d шагов, режим %s)", release_id, len(steps), mode)
 
 
+def run_rollback(settings: Settings, payload: dict, author: str) -> None:
+    """Откат модуля: команда уже подтверждена оператором в боте.
+
+    По умолчанию — симуляция (D-017); реальный play rollback-module —
+    только при settings.real_execution_enabled.
+    """
+    from auto_release.orchestrator.rollback import RollbackRunner
+
+    url = settings.database_url
+    shell = payload.get("shell", "fe/core-tudocs")
+    app = payload.get("app", "")
+    version = payload.get("version", "")
+    real = settings.real_execution_enabled
+    client = GitlabClient(settings.gitlab_url, settings.gitlab_token)
+    runner = RollbackRunner(client, dry_run=not real)
+    db.emit_event(url, "rollback_started", None,
+                  {"app": app, "version": version, "shell": shell,
+                   "simulation": not real, "author": author})
+    try:
+        res = runner.execute(shell, app, version)
+        db.emit_event(url, "rollback_done", None,
+                      {"app": app, "version": version, "shell": shell,
+                       "simulation": not real, "author": author,
+                       "backup": (res.get("backup") or {}).get("dir")})
+    except Exception as exc:  # noqa: BLE001 — сбой отката не валит дирижёр
+        db.emit_event(url, "rollback_failed", None,
+                      {"app": app, "version": version, "shell": shell, "error": str(exc)})
+        log.error("откат %s → %s (%s): %s", app, version, shell, exc)
+    finally:
+        client.close()
+
+
 def handle_command(settings: Settings, cmd: dict) -> None:
     kind = cmd["kind"]
     release_id = cmd["release_id"]
@@ -216,6 +248,16 @@ def handle_command(settings: Settings, cmd: dict) -> None:
         contours = [contour] if contour in ("A", "B") else ["A", "B"]
         for c in contours:
             run_compose_cycle(settings, trigger="manual", contour=c)
+        db.finish_command(url, cmd["id"])
+        return
+
+    if kind == "rollback":
+        payload = cmd.get("payload") or {}
+        db.add_audit(url, "rollback", author_id=cmd["author_id"],
+                     author_name=cmd["author_name"],
+                     details=f"{payload.get('app')} → {payload.get('version')} "
+                             f"({payload.get('shell')})")
+        run_rollback(settings, payload, author)
         db.finish_command(url, cmd["id"])
         return
 
