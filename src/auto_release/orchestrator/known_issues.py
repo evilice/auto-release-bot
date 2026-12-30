@@ -22,6 +22,79 @@ KNOWN_ISSUES = [
         "added": "2026-12-30",
         "expires": "2027-01-15",
     },
+    {
+        "match": "TC_TUDOCS_051",
+        "section": None,
+        "reason": ("ЕГАИС сопоставление: дефолтная вкладка теперь «Все» (#71156337), "
+                   "тест ждёт прежний порядок вкладок; адаптирован на ветке qa-e2e "
+                   "test/tudocs-redesign-4qa, не смёржен в development"),
+        "card": "71156337",
+        "added": "2026-12-30",
+        "expires": "2027-01-15",
+    },
+    {
+        "match": "TC_TUDOCS_651",
+        "section": None,
+        "reason": ("Контрагенты реестр: «Вид» (counterpartyRoles) в ТУ ДОКС ведётся "
+                   "только в extu — колонка и фильтр скрыты намеренно "
+                   "(getUnsupportedCounterpartyFields, #75259979); тест зря ждёт «Вид»; "
+                   "адаптирован на test/tudocs-redesign-4qa"),
+        "card": "75259979",
+        "added": "2026-12-30",
+        "expires": "2027-01-15",
+    },
+    {
+        "match": "TC_TUDOCS_667",
+        "section": None,
+        "reason": ("REBASE/Toka: справочник переведён на integrations-v3 + tudocs-gateway "
+                   "(fe/stores 5fb64562/dfd7a181, REBASE v3 #77169601) — ключ Rebase на "
+                   "сервере, нужен settings.credentialsConfigured; тест мокает прямой "
+                   "backoffice.toka.rest и v2-интеграцию без credentialsConfigured → 0 "
+                   "строк; нужна адаптация мока под шлюз (QA), не регрессия продукта"),
+        "card": "77169601",
+        "added": "2026-12-30",
+        "expires": "2027-01-31",
+    },
+    {
+        "match": "structure-drawers.spec.ts",
+        "section": None,
+        "reason": ("Настройки организации: drawer торговой точки redesign-2 (#73577689, "
+                   "fe/app-organizations 9f46f41), набор вкладок изменился; адаптирован "
+                   "на test/tudocs-redesign-4qa, не смёржен в development"),
+        "card": "73577689",
+        "added": "2026-12-30",
+        "expires": "2027-01-15",
+    },
+    {
+        "match": "redesign-home-smoke.spec.ts",
+        "section": None,
+        "reason": ("Главная redesign-2 (#73577689): плитка «Реестр док-ов ЕГАИС» → "
+                   "«Документы ЕГАИС», пейволл-текст на плитке (DisabledReason #73815858, "
+                   "тариф тест-аккаунта без ЕГАИС); адаптирован на test/tudocs-redesign-4qa"),
+        "card": "73577689",
+        "added": "2026-12-30",
+        "expires": "2027-01-15",
+    },
+    {
+        "match": "быстрые переходы: плитки ТУ ДОКС",
+        "section": None,
+        "reason": ("Главная быстрые переходы (#73577689): имена/порядок плиток изменились "
+                   "(«Документы ЕГАИС»), пейволл-текст на плитке (DisabledReason #73815858); "
+                   "адаптирован на test/tudocs-redesign-4qa"),
+        "card": "73577689",
+        "added": "2026-12-30",
+        "expires": "2027-01-15",
+    },
+    {
+        "match": "redesign-cards-smoke.spec.ts",
+        "section": None,
+        "reason": ("integrations карточки: test.fail по #77126190 устарел — подпись кнопки "
+                   "исправлена, тест проходит → «Expected to fail, but passed»; маркер снят "
+                   "на test/tudocs-redesign-4qa, не смёржен в development"),
+        "card": "77126190",
+        "added": "2026-12-30",
+        "expires": "2027-01-15",
+    },
 ]
 
 
