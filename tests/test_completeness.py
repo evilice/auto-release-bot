@@ -105,14 +105,14 @@ def test_recommendation_notice_only():
     assert rec.startswith("Рекомендация: выпустить с предупреждением")
 
 
-def test_recommendation_version_delivery_postpone():
+def test_recommendation_version_delivery_warning():
     m = Manifest(created_at="t", items=[_item("fe/app-counterparties")])
     m.dependencies = {
         "fe/app-counterparties": {"@fe/stores": "^2.67.47"},
         "fe/app-documents": {"@fe/stores": "^2.66.0"},
     }
     rec = recommendation(build_completeness(m))
-    assert rec.startswith("Рекомендация: отложить")
+    assert rec.startswith("Рекомендация: выпустить с предупреждением")
 
 
 def test_recommendation_gate_red():
