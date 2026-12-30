@@ -18,6 +18,8 @@ from auto_release.core.version import next_patch, prepared_release_version
 from auto_release.gitlab import GitlabClient
 from auto_release.kaiten import KaitenClient
 from auto_release.orchestrator import db, sync
+from auto_release.orchestrator.blast import build_blast, render_blast
+from auto_release.orchestrator.completeness import build_completeness, render_completeness
 from auto_release.orchestrator.impact import build_impact, render_impact
 
 log = logging.getLogger("compose")
@@ -145,6 +147,28 @@ def enrich_kaiten(manifest: Manifest, settings: Settings) -> dict[str, dict]:
     return cards
 
 
+def collect_dependencies(manifest: Manifest, clones_dir: str) -> dict[str, dict]:
+    """@fe/* зависимости app-ов/оболочек из package.json (данные для Ф3/Ф4)."""
+    specs = {s.full_path: s for s in REGISTRY}
+    deps: dict[str, dict] = {}
+    for item in manifest.items:
+        spec = specs.get(item.repo)
+        if spec is None or item.role == "standalone":
+            continue
+        raw = sync.read_file_at_ref(
+            spec, clones_dir, f"origin/{item.working_branch}", "package.json"
+        )
+        if not raw:
+            continue
+        try:
+            pkg = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        merged = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+        deps[item.repo] = {k: v for k, v in merged.items() if k.startswith("@fe/")}
+    return deps
+
+
 def render_report(manifest: Manifest, cards: dict[str, dict]) -> str:
     lines = [f"# Состав релиза — {manifest.created_at}", ""]
     for contour, title in (("A", "Контур A — tusoft/goods-manager"),
@@ -178,6 +202,8 @@ def render_report(manifest: Manifest, cards: dict[str, dict]) -> str:
                 lines.append(f"- карточки: {', '.join('#' + c for c in item.card_ids)}")
             lines.append("")
     lines += render_impact(manifest.impact)
+    lines += render_blast(manifest.blast)
+    lines += render_completeness(manifest.completeness)
     if cards:
         lines += ["## Карточки Kaiten", ""]
         for card_id, info in cards.items():
@@ -234,6 +260,9 @@ def main() -> None:
 
     cards = enrich_kaiten(manifest, settings)
     manifest.impact = build_impact(manifest)
+    manifest.dependencies = collect_dependencies(manifest, settings.clones_dir)
+    manifest.blast = build_blast(manifest)
+    manifest.completeness = build_completeness(manifest)
     report = render_report(manifest, cards)
 
     release_id = None
