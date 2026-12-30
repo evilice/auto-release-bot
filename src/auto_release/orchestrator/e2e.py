@@ -32,17 +32,14 @@ class E2eRunner:
         self.heartbeat = heartbeat
         self.pipelines: dict[str, int] = {}
         self.results: dict[str, dict] = {}
+        self.defects: list[dict] = []
+        self.passed_names: set[tuple] = set()
 
     def run(self, sections: list[str]) -> None:
+        """Прогон и сбор итогов. Красные тесты не валят прогон — их разбирает
+        триаж Ф7; E2eError только при инфраструктурном сбое (таймаут, ноль тестов)."""
         self.trigger(sections)
         self.wait()
-        bad = [s for s, r in self.results.items() if r["verdict"] != "passed"]
-        if bad:
-            detail = ", ".join(
-                f"{s}: {self.results[s]['failed']} красных из {self.results[s]['total']}"
-                for s in bad
-            )
-            raise E2eError(f"e2e не подтвердили релиз — {detail}")
 
     def trigger(self, sections: list[str]) -> None:
         if not sections:
@@ -81,13 +78,33 @@ class E2eRunner:
 
     def _verdict(self, section: str, pid: int) -> dict:
         s = self.client.test_report_summary(E2E_REPO, pid)
-        total = s.get("total", 0)
-        failed = s.get("failed", 0)
-        error = s.get("error", 0)
-        # total == 0 — тесты не собрались/не дошли до стенда: считаем красным.
-        ok = total > 0 and failed == 0 and error == 0
-        res = {"pipeline_id": pid, "total": total, "failed": failed + error,
-               "skipped": s.get("skipped", 0), "verdict": "passed" if ok else "failed"}
+        # GitLab отдаёт counts во вложенном total; фейки/старый формат — плоско.
+        counts = s.get("total") if isinstance(s.get("total"), dict) else s
+        total = counts.get("count", counts.get("total", 0))
+        failed = counts.get("failed", 0) + counts.get("error", 0)
+        skipped = counts.get("skipped", 0)
+        if total == 0:
+            raise E2eError(
+                f"e2e раздел {section}: ноль тестов — стенд/логин недоступен или сборка упала")
+        self._collect_cases(section, pid)
+        res = {"pipeline_id": pid, "total": total, "failed": failed,
+               "skipped": skipped, "verdict": "passed" if failed == 0 else "failed"}
         log.info("e2e: раздел %s — %s (%d тестов, %d красных, %d skipped)",
-                 section, res["verdict"], total, res["failed"], res["skipped"])
+                 section, res["verdict"], total, failed, skipped)
         return res
+
+    def _collect_cases(self, section: str, pid: int) -> None:
+        report = self.client.test_report(E2E_REPO, pid)
+        for suite in report.get("test_suites", []):
+            for case in suite.get("test_cases", []):
+                key = (case.get("classname", ""), case.get("name", ""))
+                status = case.get("status")
+                if status == "success":
+                    self.passed_names.add(key)
+                elif status in ("failed", "error"):
+                    self.defects.append({
+                        "section": section,
+                        "classname": key[0],
+                        "name": key[1],
+                        "message": str(case.get("system_output") or "")[:300],
+                    })

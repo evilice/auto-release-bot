@@ -9,10 +9,11 @@ from auto_release.orchestrator.wave import plan_wave
 
 
 class FakeE2eClient:
-    def __init__(self, statuses=None, summaries=None):
+    def __init__(self, statuses=None, summaries=None, cases=None):
         self.created = []
         self.statuses = statuses or {}
         self.summaries = summaries or {}
+        self.cases = cases or {}
 
     def create_pipeline(self, fp, ref, variables=None):
         pid = 100 + len(self.created)
@@ -25,6 +26,17 @@ class FakeE2eClient:
     def test_report_summary(self, fp, pid):
         return self.summaries.get(
             pid, {"total": 5, "success": 5, "failed": 0, "skipped": 0, "error": 0})
+
+    def test_report(self, fp, pid):
+        if pid in self.cases:
+            return {"test_suites": [{"test_cases": self.cases[pid]}]}
+        s = self.test_report_summary(fp, pid)
+        counts = s.get("total") if isinstance(s.get("total"), dict) else s
+        failed = counts.get("failed", 0) + counts.get("error", 0)
+        cases = [{"classname": "tudocs/x.spec.ts", "name": f"тест {i}",
+                  "status": "failed", "system_output": "expect failed"}
+                 for i in range(failed)]
+        return {"test_suites": [{"test_cases": cases}]}
 
 
 def _manifest(plan):
@@ -119,3 +131,29 @@ def test_runner_empty_plan_skips_e2e():
     runner.impact = {}
     runner.run_step("*", E2E_STEP)
     assert client.created == []
+
+
+def test_nested_summary_and_defect_collection():
+    client = FakeE2eClient(summaries={
+        100: {"total": {"count": 12, "success": 10, "failed": 1, "skipped": 1, "error": 0}}})
+    runner = E2eRunner(client, dry_run=False, poll_seconds=0)
+    runner.run(["smoke"])
+    assert runner.results["smoke"]["total"] == 12
+    assert runner.results["smoke"]["failed"] == 1
+    assert len(runner.defects) == 1
+    assert runner.defects[0]["section"] == "smoke"
+
+
+def test_flaky_only_is_go():
+    cases = [
+        {"classname": "tudocs/x.spec.ts", "name": "тест А", "status": "failed"},
+        {"classname": "tudocs/x.spec.ts", "name": "тест А", "status": "success"},
+    ]
+    client = FakeE2eClient(
+        summaries={100: {"total": 2, "success": 1, "failed": 1, "skipped": 0, "error": 0}},
+        cases={100: cases})
+    runner = WaveRunner(client, None, dry_run=False)
+    runner.impact = {"plan": ["egais"]}
+    runner.run_step("*", E2E_STEP)  # не падает: flaky → go
+    assert runner.e2e_verdict["verdict"] == "go"
+    assert runner.e2e_verdict["flaky"] == 1

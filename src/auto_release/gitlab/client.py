@@ -154,3 +154,8 @@ class GitlabClient:
         return self._get(
             f"{self._project_path(full_path)}/pipelines/{pipeline_id}/test_report_summary"
         )
+
+    def test_report(self, full_path: str, pipeline_id: int) -> dict:
+        return self._get(
+            f"{self._project_path(full_path)}/pipelines/{pipeline_id}/test_report"
+        )

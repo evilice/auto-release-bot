@@ -18,10 +18,11 @@ from auto_release.core.models import Manifest
 from auto_release.core.registry import REGISTRY
 from auto_release.gitlab import GitlabClient
 from auto_release.orchestrator import livebundle
-from auto_release.orchestrator.e2e import E2E_STEP, E2eRunner
+from auto_release.orchestrator.e2e import E2E_STEP, E2eError, E2eRunner
 from auto_release.orchestrator.gitops import GitOps
 from auto_release.orchestrator.livebundle import PROD_URLS
 from auto_release.orchestrator.release import ReleaseStop
+from auto_release.orchestrator.triage import triage
 from auto_release.orchestrator.wave import plan_wave
 
 log = logging.getLogger("runner")
@@ -48,6 +49,7 @@ class WaveRunner:
         self.impact: dict = {}
         self.heartbeat = None
         self.e2e_results: dict = {}
+        self.e2e_verdict: dict = {}
         self._e2e: E2eRunner | None = None
 
     def run(self, manifest: Manifest, contour: str) -> dict:
@@ -104,6 +106,12 @@ class WaveRunner:
                                   heartbeat=self.heartbeat)
         self._e2e.run(sections)
         self.e2e_results = self._e2e.results
+        report = triage(self._e2e.defects, sections, self._e2e.passed_names)
+        self.e2e_verdict = report
+        if report["verdict"] == "no-go":
+            blockers = [d for d in report["defects"] if d["class"] == "блокер"]
+            detail = "; ".join(f"{d['section']}: {d['name']}" for d in blockers)
+            raise E2eError(f"no-go — блокер(ы) e2e: {detail}")
 
     # --- MR / merge / tag -------------------------------------------------
 

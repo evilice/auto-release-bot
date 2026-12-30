@@ -200,7 +200,8 @@ def execute_wave(settings: Settings, release_id: int, manifest: Manifest, author
     db.emit_event(url, "wave_progress", release_id,
                   {"mode": mode, "steps": len(steps),
                    "repos": [i.repo for i in manifest.with_changes],
-                   "e2e": runner.e2e_results if real else {}})
+                   "e2e": runner.e2e_results if real else {},
+                   "e2e_verdict": runner.e2e_verdict if real else {}})
     db.set_status(url, release_id, ReleaseState.VERIFYING)
     db.set_status(url, release_id, ReleaseState.RELEASED)
     db.emit_event(url, "released", release_id,

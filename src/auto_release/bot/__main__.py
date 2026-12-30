@@ -17,6 +17,7 @@ from auto_release.bot.render import TG_LIMIT, composition_card, history_text, re
 from auto_release.core import Settings
 from auto_release.core.models import Manifest
 from auto_release.orchestrator import db
+from auto_release.orchestrator.triage import render_triage
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -242,6 +243,9 @@ async def deliver_one(bot: Bot, event: dict) -> None:
         if e2e:
             passed = sum(1 for r in e2e.values() if r.get("verdict") == "passed")
             text += f"\ne2e (qa-e2e CI): {passed}/{len(e2e)} разделов зелёные"
+        verdict = payload.get("e2e_verdict") or {}
+        if verdict.get("defects"):
+            text += "\n" + "\n".join(render_triage(verdict))
         await bot.send_message(chat_id, text)
     elif kind == "postponed":
         await bot.send_message(chat_id, f"Релиз #{release_id} отложен ({payload.get('author')}).")
