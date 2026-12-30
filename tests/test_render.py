@@ -19,6 +19,7 @@ def test_composition_card():
     assert "Релиз #7" in text
     assert "fe/app-documents: 1.11.29 → 1.11.30" in text
     assert "Без изменений: fe/app-reports" in text
+    assert "Рекомендация:" in text
     assert len(text) <= 4000
 
 

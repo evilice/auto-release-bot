@@ -95,18 +95,45 @@ def render_completeness(completeness: dict) -> list[str]:
 
 
 def card_completeness(completeness: dict) -> list[str]:
-    """Компактный блок для карточки подтверждения в Telegram."""
+    """Компактный блок для карточки подтверждения в Telegram.
+
+    Карточки дедуплицируются (одна карточка может встречаться в нескольких репо),
+    нотис-пробелы отделены от доставки версий — чтобы блок читался, а не пестрил
+    повторами.
+    """
     if not completeness:
         return []
     lines = [f"Полнота: {completeness['verdict']}"]
-    notes = []
-    for gap in completeness.get("changelog_gaps", []):
-        notes.append(f"CHANGELOG без коммитов #{gap['card']}")
-    for gap in completeness.get("commit_gaps", []):
-        notes.append(f"коммит без записи #{gap['card']}")
+    cm_cards = sorted({g["card"] for g in completeness.get("commit_gaps", [])})
+    cl_cards = sorted({g["card"] for g in completeness.get("changelog_gaps", [])})
+    notice = []
+    if cm_cards:
+        notice.append("коммиты без записи в CHANGELOG: "
+                      + ", ".join(f"#{c}" for c in cm_cards))
+    if cl_cards:
+        notice.append("записи CHANGELOG без коммитов: "
+                      + ", ".join(f"#{c}" for c in cl_cards))
+    if notice:
+        lines.append("Нотис-пробелы: " + "; ".join(notice))
     for vd in completeness.get("version_delivery", []):
         lag = ", ".join(a.replace("fe/app-", "") for a in vd["lagging"])
-        notes.append(f"{vd['lib']} отстаёт: {lag}")
-    if notes:
-        lines.append("Пробелы: " + "; ".join(notes))
+        lines.append(f"Доставка версий: {vd['lib']} max {vd['max']}, отстают: {lag}")
     return lines
+
+
+def recommendation(completeness: dict, gate_ok: bool = True) -> str:
+    """Дефолт-рекомендация Ф8 по неполным задачам (Q16, D-022), детерминированно.
+
+    Решение принимает человек кнопкой; это лишь опора. Приоритет: красный gate и
+    отставание доставки версий общих библиотек — «отложить»; только нотис-пробелы
+    (CHANGELOG↔коммиты) — «выпустить с предупреждением»; пробелов нет — «выпустить».
+    """
+    if not gate_ok:
+        return "Рекомендация: отложить — gate не success"
+    if completeness.get("version_delivery"):
+        return ("Рекомендация: отложить — бамп общих библиотек не доехал до части "
+                "потребителей (разнобой версий)")
+    if completeness.get("gaps", 0):
+        return ("Рекомендация: выпустить с предупреждением — пробелы только в CHANGELOG, "
+                "на код выпуска не влияют (нотис будет неполным)")
+    return "Рекомендация: выпустить — полнота подтверждена"

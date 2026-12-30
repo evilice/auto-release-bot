@@ -1,7 +1,11 @@
 """Ф3: полнота — покрытие карточек, CHANGELOG↔коммиты, доставка версий библиотек."""
 
 from auto_release.core.models import CommitInfo, Manifest, RepoItem
-from auto_release.orchestrator.completeness import build_completeness, card_completeness
+from auto_release.orchestrator.completeness import (
+    build_completeness,
+    card_completeness,
+    recommendation,
+)
 
 
 def _item(repo, cards=None, changelog=None, commits=None, has_changes=True):
@@ -63,3 +67,53 @@ def test_card_completeness_notes():
     lines = card_completeness(build_completeness(m))
     assert lines[0] == "Полнота: есть пробелы"
     assert any("#70000555" in line for line in lines)
+
+
+def test_card_completeness_dedup_and_separation():
+    # Одна карточка без записи в CHANGELOG в двух репо — в блоке один раз,
+    # нотис-пробелы отделены от доставки версий.
+    m = Manifest(created_at="t", items=[
+        _item("fe/app-documents", changelog=[],
+              commits=[CommitInfo(sha="s1", title="fix #70000666", card_ids=["70000666"])]),
+        _item("fe/app-edo", changelog=[],
+              commits=[CommitInfo(sha="s2", title="fix #70000666", card_ids=["70000666"])]),
+    ])
+    m.dependencies = {
+        "fe/app-counterparties": {"@fe/stores": "^2.67.47"},
+        "fe/app-documents": {"@fe/stores": "^2.66.0"},
+    }
+    c = build_completeness(m)
+    assert len(c["commit_gaps"]) == 2  # по репо
+    lines = card_completeness(c)
+    notice = [l for l in lines if l.startswith("Нотис-пробелы")]
+    assert len(notice) == 1
+    assert notice[0].count("#70000666") == 1  # дедуп
+    assert any(l.startswith("Доставка версий:") for l in lines)
+
+
+def test_recommendation_full():
+    m = Manifest(created_at="t", items=[_item("fe/app-documents",
+        changelog=["- фикс #70000444"],
+        commits=[CommitInfo(sha="s", title="fix #70000444", card_ids=["70000444"])])])
+    assert recommendation(build_completeness(m)).startswith("Рекомендация: выпустить —")
+
+
+def test_recommendation_notice_only():
+    m = Manifest(created_at="t", items=[_item("fe/app-documents",
+        changelog=["- фикс #70000222"], commits=[])])
+    rec = recommendation(build_completeness(m))
+    assert rec.startswith("Рекомендация: выпустить с предупреждением")
+
+
+def test_recommendation_version_delivery_postpone():
+    m = Manifest(created_at="t", items=[_item("fe/app-counterparties")])
+    m.dependencies = {
+        "fe/app-counterparties": {"@fe/stores": "^2.67.47"},
+        "fe/app-documents": {"@fe/stores": "^2.66.0"},
+    }
+    rec = recommendation(build_completeness(m))
+    assert rec.startswith("Рекомендация: отложить")
+
+
+def test_recommendation_gate_red():
+    assert recommendation({}, gate_ok=False).startswith("Рекомендация: отложить")
